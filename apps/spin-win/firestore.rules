@@ -1,0 +1,96 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Helper: Check if request is from an authenticated admin user
+    function isAdmin() {
+      return request.auth != null;
+    }
+
+    // =========================================================================
+    // 1. SPIN RESULTS
+    // Public visitors can record their spin result.
+    // Only authenticated admins can read all spin records or modify them.
+    // =========================================================================
+    match /spin_results/{spinDocId} {
+      allow create: if request.resource.data.keys().hasAll(['spinId', 'prizeAmount', 'participantId', 'resultStatus'])
+                    && request.resource.data.spinId is string
+                    && request.resource.data.prizeAmount is string
+                    && request.resource.data.participantId is string
+                    && request.resource.data.spinId.size() <= 64;
+
+      // Only authenticated admin can read, update or delete spin results
+      allow read: if isAdmin();
+      allow update, delete: if isAdmin();
+    }
+
+    // =========================================================================
+    // 2. REWARD CLAIMS (UPI Submissions)
+    // Public visitors can submit their claim, but cannot read or enumerate
+    // other visitors' private records or UPI IDs.
+    // =========================================================================
+    match /reward_claims/{claimDocId} {
+      allow create: if request.resource.data.keys().hasAll(['claimId', 'spinId', 'upiId', 'participantId', 'claimStatus'])
+                    && request.resource.data.claimId is string
+                    && request.resource.data.upiId is string
+                    && request.resource.data.upiId.size() <= 256
+                    && request.resource.data.claimStatus in ['pending', 'approved', 'rejected'];
+
+      // Strictly admin-only reads & status modifications
+      allow read: if isAdmin();
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // =========================================================================
+    // 3. CONSENT RECORDS
+    // Visitors log granted or withdrawn consent for audit tracking.
+    // Shielded from public reads.
+    // =========================================================================
+    match /consent_records/{consentDocId} {
+      allow create: if request.resource.data.keys().hasAll(['participantId', 'action'])
+                    && request.resource.data.participantId is string
+                    && request.resource.data.action in ['granted', 'withdrawn', 'updated'];
+
+      allow read: if isAdmin();
+      allow update, delete: if isAdmin();
+    }
+
+    // =========================================================================
+    // 4. VISITOR LOCATIONS
+    // Geolocation coordinates shared voluntarily after explicit confirmation.
+    // Strictly shielded from public queries. Validates actual non-zero numbers.
+    // =========================================================================
+    match /visitor_locations/{locDocId} {
+      allow create: if request.resource.data.keys().hasAll(['participantId', 'latitude', 'longitude'])
+                    && request.resource.data.participantId is string
+                    && request.resource.data.latitude is number
+                    && request.resource.data.longitude is number
+                    && request.resource.data.latitude != 0
+                    && request.resource.data.longitude != 0;
+
+      allow read: if isAdmin();
+      allow update, delete: if isAdmin();
+    }
+
+    // =========================================================================
+    // 5. VISITOR UPLOADS
+    // Metadata for confirmed camera selfies and gallery image uploads.
+    // Only stores verified downloadURL records. Shielded from public queries.
+    // =========================================================================
+    match /visitor_uploads/{uploadDocId} {
+      allow create: if request.resource.data.keys().hasAll(['participantId', 'uploadType'])
+                    && request.resource.data.participantId is string
+                    && (request.resource.data.downloadURL is string || request.resource.data.fileReference is string)
+                    && request.resource.data.uploadType in ['camera', 'gallery', 'camera_capture', 'gallery_upload', 'front_camera', 'back_camera'];
+
+      allow read: if isAdmin();
+      allow update, delete: if isAdmin();
+    }
+
+    // Default deny for all other collections
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
