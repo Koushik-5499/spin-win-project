@@ -1,0 +1,53 @@
+# Dependencies
+node_modules/
+
+# Environment variables (keep .env.example)
+.env
+.env.*
+!.env.example
+
+# Local SQLite databases & sensitive Excel/CSV/Contact data
+data/students.db
+data/*.db
+data/*.csv
+data/source/*.xlsx
+*.db
+*.sqlite
+*.sqlite3
+*.xlsx
+*.csv
+*.vcf
+
+# Private keys, certificates & credentials
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.private.key
+serviceAccountKey.json
+*service-account*.json
+credentials*.json
+
+# Temporary cookies, logs & editor/OS files
+admin_cookie.txt
+user_cookie.txt
+*cookie*.txt
+*.log
+npm-debug.log*
+firebase-debug.log*
+firestore-debug.log*
+ui-debug.log*
+.firebase/
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp
+*.bak
+
+# Generated backup / dump / archive files
+*backup*
+*.sql
+*.dump
+*.tar.gz
+*.zip
