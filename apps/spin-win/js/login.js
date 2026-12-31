@@ -6,7 +6,6 @@
 import {
   auth,
   signInWithEmailAndPassword,
-  createUserWithEmailAndPassword,
   sendEmailVerification,
   signOut,
   onAuthStateChanged,
@@ -22,40 +21,25 @@ document.addEventListener('DOMContentLoaded', async () => {
   const emailInput = document.getElementById('admin-email');
   const passwordInput = document.getElementById('admin-password');
   const errorAlert = document.getElementById('login-error-alert');
-  const successAlert = document.getElementById('login-success-alert');
   const signInBtn = document.getElementById('login-submit-btn');
-  const registerBtn = document.getElementById('register-submit-btn');
   const togglePassBtn = document.getElementById('toggle-password-btn');
 
   let isAuthActionInProgress = false;
 
   function showError(msg) {
-    if (successAlert) successAlert.style.display = 'none';
     if (!errorAlert) return;
     errorAlert.innerText = msg;
     errorAlert.style.display = 'block';
   }
 
-  function showSuccess(msg) {
-    if (errorAlert) errorAlert.style.display = 'none';
-    if (!successAlert) return;
-    successAlert.innerText = msg;
-    successAlert.style.display = 'block';
-  }
-
   function hideMessages() {
     if (errorAlert) errorAlert.style.display = 'none';
-    if (successAlert) successAlert.style.display = 'none';
   }
 
-  function setBusy(busy, mode = 'signin') {
+  function setBusy(busy) {
     if (signInBtn) {
       signInBtn.disabled = busy;
-      signInBtn.innerText = busy && mode === 'signin' ? 'Signing In...' : 'Sign In';
-    }
-    if (registerBtn) {
-      registerBtn.disabled = busy;
-      registerBtn.innerText = busy && mode === 'register' ? 'Creating Account...' : 'Create Account / Register';
+      signInBtn.innerText = busy ? 'Signing In...' : 'Sign In';
     }
   }
 
@@ -130,16 +114,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     return { email, password };
   }
 
-  function formatAuthError(err, mode) {
+  function formatAuthError(err) {
     switch (err?.code) {
       case 'auth/user-not-found':
       case 'auth/wrong-password':
       case 'auth/invalid-credential':
         return 'Invalid email or password.';
-      case 'auth/email-already-in-use':
-        return 'An account with this email already exists. Use Sign In instead.';
-      case 'auth/weak-password':
-        return 'Password must be at least 6 characters long.';
       case 'auth/invalid-email':
         return 'Invalid email format. Please provide a valid email address.';
       case 'auth/too-many-requests':
@@ -147,9 +127,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       case 'auth/operation-not-allowed':
         return 'Email/Password sign-in is not enabled in Firebase Authentication.';
       default:
-        return mode === 'register'
-          ? (err?.message || 'Registration failed. Please try again.')
-          : (err?.message || 'Authentication failed. Please check your credentials.');
+        return err?.message || 'Authentication failed. Please check your credentials.';
     }
   }
 
@@ -173,7 +151,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     showError('Firebase Authentication is not configured.');
   }
 
-  // 1. EMAIL & PASSWORD SIGN IN
+  // EMAIL & PASSWORD SIGN IN
   if (loginForm) {
     loginForm.addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -188,55 +166,14 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (!creds) return;
 
       isAuthActionInProgress = true;
-      setBusy(true, 'signin');
+      setBusy(true);
 
       try {
         const userCredential = await signInWithEmailAndPassword(auth, creds.email, creds.password);
         await handleAuthorizedRedirect(userCredential.user);
       } catch (err) {
         console.error('Firebase Auth Sign-In Error:', err?.code || err?.message);
-        showError(formatAuthError(err, 'signin'));
-      } finally {
-        isAuthActionInProgress = false;
-        setBusy(false);
-      }
-    });
-  }
-
-  // 2. CREATE ACCOUNT / REGISTER (Creates Firebase Auth user ONLY; never grants admin)
-  if (registerBtn) {
-    registerBtn.addEventListener('click', async () => {
-      hideMessages();
-
-      if (!auth || !isFirebaseConfigured()) {
-        showError('Firebase Authentication is not configured.');
-        return;
-      }
-
-      const creds = validateCredentials();
-      if (!creds) return;
-
-      if (creds.password.length < 6) {
-        showError('Password must be at least 6 characters long to create an account.');
-        passwordInput?.focus();
-        return;
-      }
-
-      isAuthActionInProgress = true;
-      setBusy(true, 'register');
-
-      try {
-        const userCredential = await createUserWithEmailAndPassword(auth, creds.email, creds.password);
-        await sendEmailVerification(userCredential.user).catch(() => {});
-        await signOut(auth).catch(() => {});
-        clearAdminSessionStorage();
-        if (passwordInput) passwordInput.value = '';
-        showSuccess(
-          `Account created for ${creds.email}. Administrator authorization is required before you can access the Admin Dashboard.`
-        );
-      } catch (err) {
-        console.error('Firebase Auth Registration Error:', err?.code || err?.message);
-        showError(formatAuthError(err, 'register'));
+        showError(formatAuthError(err));
       } finally {
         isAuthActionInProgress = false;
         setBusy(false);

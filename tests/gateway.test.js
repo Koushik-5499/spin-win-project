@@ -727,7 +727,7 @@ test("Simultaneous dual-app session switching, CSRF protection, and student isol
   }
 });
 
-test("Spin & Win login page has zero Google login UI/code and preserves Email/Password + Register", () => {
+test("Spin & Win login page has zero Google login or registration UI/code and preserves Email/Password Sign In", () => {
   const loginHtml = fs.readFileSync(path.join(ROOT_DIR, "apps/spin-win/login.html"), "utf8");
   const loginJs = fs.readFileSync(path.join(ROOT_DIR, "apps/spin-win/js/login.js"), "utf8");
   const fbJs = fs.readFileSync(path.join(ROOT_DIR, "apps/spin-win/js/firebase-config.js"), "utf8");
@@ -737,13 +737,13 @@ test("Spin & Win login page has zero Google login UI/code and preserves Email/Pa
     assert.doesNotMatch(text, /signInWithPopup/);
     assert.doesNotMatch(text, /google-login-btn/);
     assert.doesNotMatch(text, /Continue with Google/);
+    assert.doesNotMatch(text, /createUserWithEmailAndPassword/);
+    assert.doesNotMatch(text, /register-submit-btn/);
+    assert.doesNotMatch(text, /Create Account \/ Register/);
   }
 
   assert.match(loginHtml, /id="admin-email"/);
   assert.match(loginHtml, /id="admin-password"/);
   assert.match(loginHtml, /id="login-submit-btn"/);
-  assert.match(loginHtml, /id="register-submit-btn"/);
-  assert.match(loginHtml, /Create Account \/ Register/);
   assert.match(loginJs, /signInWithEmailAndPassword/);
-  assert.match(loginJs, /createUserWithEmailAndPassword/);
 });

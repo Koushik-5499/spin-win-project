@@ -22,7 +22,6 @@ import {
 import { 
   getAuth, 
   signInWithEmailAndPassword, 
-  createUserWithEmailAndPassword,
   sendEmailVerification,
   signOut, 
   onAuthStateChanged,
@@ -109,7 +108,6 @@ export {
 };
 export { 
   signInWithEmailAndPassword, 
-  createUserWithEmailAndPassword,
   sendEmailVerification,
   signOut, 
   onAuthStateChanged 
