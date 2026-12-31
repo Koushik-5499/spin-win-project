@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Login - Student Database</title>
+  <link rel="stylesheet" href="/style.css">
+  <style>
+    .login-page {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      background: linear-gradient(180deg, #f8faff 0%, #f3f5f9 100%);
+    }
+    .login-card {
+      background: white;
+      padding: 40px;
+      border-radius: 22px;
+      box-shadow: 0 14px 34px rgba(23, 32, 51, 0.06);
+      width: 100%;
+      max-width: 400px;
+      text-align: center;
+    }
+    .login-card h1 {
+      font-size: 28px;
+      margin-bottom: 8px;
+    }
+    .login-card p {
+      color: #667085;
+      margin-bottom: 30px;
+    }
+    .form-group {
+      margin-bottom: 20px;
+      text-align: left;
+    }
+    .form-group label {
+      display: block;
+      margin-bottom: 8px;
+      font-size: 14px;
+      font-weight: 700;
+      color: #344054;
+    }
+    .input-wrapper {
+      position: relative;
+    }
+    .login-card input {
+      width: 100%;
+      min-height: 50px;
+      padding: 0 14px;
+      border: 1px solid #d8deea;
+      border-radius: 12px;
+      background: #fbfcff;
+      font-size: 16px;
+      outline: none;
+      transition: border-color 0.2s;
+    }
+    .login-card input:focus {
+      border-color: #3347a7;
+    }
+    .toggle-password {
+      position: absolute;
+      right: 14px;
+      top: 50%;
+      transform: translateY(-50%);
+      background: none;
+      border: none;
+      color: #667085;
+      font-size: 14px;
+      cursor: pointer;
+      padding: 0;
+    }
+    .login-btn {
+      width: 100%;
+      min-height: 50px;
+      background: #3347a7;
+      color: white;
+      border: none;
+      border-radius: 12px;
+      font-size: 16px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: background 0.2s;
+      margin-top: 10px;
+    }
+    .login-btn:hover {
+      background: #25347a;
+    }
+    .login-btn:disabled {
+      opacity: 0.7;
+      cursor: not-allowed;
+    }
+    .error-msg {
+      color: #d92d20;
+      font-size: 14px;
+      margin-top: 15px;
+      min-height: 20px;
+    }
+  </style>
+</head>
+<body>
+  <div class="login-page">
+    <div class="login-card">
+      <p class="eyebrow" style="margin-bottom: 12px;">C29 DIRECTORY</p>
+      <h1>Student Database</h1>
+      <p>Please login to access the database</p>
+      
+      <form id="loginForm">
+        <div class="form-group">
+          <label for="username">Username</label>
+          <input type="text" id="username" required autocomplete="username">
+        </div>
+        <div class="form-group">
+          <label for="password">Password</label>
+          <div class="input-wrapper">
+            <input type="password" id="password" required autocomplete="current-password">
+            <button type="button" class="toggle-password" id="togglePassword">Show</button>
+          </div>
+        </div>
+        <button type="submit" class="login-btn" id="loginBtn">Login</button>
+        <div class="error-msg" id="errorMsg"></div>
+      </form>
+    </div>
+  </div>
+  <script src="/login.js"></script>
+</body>
+</html>

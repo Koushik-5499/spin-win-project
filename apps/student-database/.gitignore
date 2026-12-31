@@ -1,0 +1,32 @@
+# Dependencies
+node_modules/
+
+# Environment variables (keep .env.example)
+.env
+.env.*
+!.env.example
+
+# Local SQLite databases & sensitive Excel/CSV data
+data/students.db
+data/*.db
+data/*.csv
+data/source/*.xlsx
+*.db
+*.sqlite
+*.sqlite3
+
+# Temporary cookies & local credentials
+admin_cookie.txt
+user_cookie.txt
+*cookie*.txt
+*.pem
+*.key
+credentials*.json
+
+# Generated backup / dump files
+*backup*
+*.bak
+*.sql
+*.dump
+*.tar.gz
+*.zip

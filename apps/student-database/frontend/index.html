@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Student Database</title>
+  <link rel="stylesheet" href="/style.css">
+  <style>
+    .admin-controls {
+      display: none; /* Shown for admins in JS */
+      margin-top: 20px;
+      padding-top: 15px;
+      border-top: 1px solid #eee;
+      gap: 10px;
+    }
+    .admin-controls button {
+      padding: 8px 12px;
+      border-radius: 6px;
+      border: none;
+      cursor: pointer;
+      font-weight: bold;
+    }
+    .btn-edit { background: #3347a7; color: white; }
+    .btn-delete { background: #d92d20; color: white; }
+    .btn-save { background: #12b76a; color: white; }
+    .btn-cancel { background: #667085; color: white; }
+    
+    .editable-field {
+      display: none;
+      width: 100%;
+      padding: 5px;
+      border: 1px solid #ccc;
+      border-radius: 4px;
+    }
+    
+    .role-badge {
+      background: #f2f4f7;
+      color: #344054;
+      padding: 4px 8px;
+      border-radius: 12px;
+      font-size: 12px;
+      font-weight: bold;
+      border: 1px solid #eaecf0;
+    }
+    .role-badge.admin {
+      background: #ecfdf3;
+      color: #027a48;
+      border-color: #d1fadf;
+    }
+  </style>
+</head>
+
+<body>
+  <main class="page">
+    <section class="hero">
+      <div>
+        <p class="eyebrow">C29 STUDENT DIRECTORY</p>
+        <h1>Student Database</h1>
+        <p class="subtitle">Search by name, class, phone number, registration number, or roll number.</p>
+      </div>
+      <div style="display: flex; flex-direction: column; align-items: flex-end; gap: 10px;">
+        <div style="display: flex; align-items: center; gap: 10px;">
+          <span id="roleIndicator" class="role-badge">USER</span>
+          <a href="/security.html" id="securityBtn" style="display:none; padding: 8px 12px; background: #3347a7; border-radius: 8px; color: white; font-weight: bold; font-size: 13px; text-decoration: none;">Security</a>
+          <button id="addStudentBtn" style="display:none; padding: 8px 12px; background: #12b76a; border-radius: 8px; color: white; border: none; font-weight: bold; font-size: 13px; cursor: pointer;">+ Add Student</button>
+          <button id="logoutBtn" style="padding: 8px 12px; background: white; border: 1px solid #d8deea; border-radius: 8px; color: #d92d20; font-weight: 700; font-size: 13px; cursor: pointer;">Logout</button>
+        </div>
+      <div class="stats">
+        <div class="stat">
+          <span id="totalStudents">-</span>
+          <small>Students</small>
+        </div>
+        <div class="stat">
+          <span id="totalClasses">-</span>
+          <small>Classes</small>
+        </div>
+      </div>
+      </div>
+    </section>
+
+    <section class="search-card">
+      <div class="filter-tabs" id="filterTabs">
+        <button type="button" class="filter-tab active" data-filter="name">NAME</button>
+        <button type="button" class="filter-tab" data-filter="class">CLASS</button>
+        <button type="button" class="filter-tab" data-filter="phone">PHONE</button>
+        <button type="button" class="filter-tab" data-filter="reg_no">REG NO</button>
+        <button type="button" class="filter-tab" data-filter="roll_no">ROLL NO</button>
+        <button type="button" class="filter-tab filter-tab-birthday" id="birthdayTab" data-filter="birthday">
+          <svg class="tab-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 21v-8a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8"/>
+            <path d="M4 16s.5-1 2-1 2.5 2 4 2 2.5-2 4-2 2.5 2 4 2 2-1 2-1"/>
+            <path d="M2 21h20"/>
+            <path d="M7 8v3"/>
+            <path d="M12 8v3"/>
+            <path d="M17 8v3"/>
+            <path d="M7 4h.01"/>
+            <path d="M12 4h.01"/>
+            <path d="M17 4h.01"/>
+          </svg>
+          <span>Birthday</span>
+        </button>
+      </div>
+      <div class="search-row" id="searchRow">
+        <div class="search-box" id="textSearchContainer">
+          <span>⌕</span>
+          <input id="searchInput" type="text" placeholder="Search student name..." autocomplete="off">
+          <button id="clearSearch" type="button" aria-label="Clear search">×</button>
+        </div>
+        <select id="classFilter" class="hidden" aria-label="Filter by class">
+          <option value="">All Classes</option>
+        </select>
+      </div>
+      <div class="helper-row" id="helperRow">
+        <span id="resultCount">Loading...</span>
+      </div>
+    </section>
+
+    <section class="content">
+      <div class="table-card" id="tableCard">
+        <div class="table-head">
+          <div>Name</div>
+          <div>Class</div>
+          <div>Roll Number</div>
+          <div>Registration Number</div>
+          <div id="phoneHeader">Phone Number</div>
+        </div>
+        <div id="results"></div>
+      </div>
+
+      <div class="birthday-card-container hidden" id="birthdaySection">
+        <div class="birthday-header">
+          <div>
+            <p class="eyebrow">UPCOMING CELEBRATIONS</p>
+            <h2>Upcoming Birthdays</h2>
+            <p class="birthday-subtitle">Next 10 upcoming student birthdays</p>
+          </div>
+          <div class="birthday-asof" id="birthdayAsOf"></div>
+        </div>
+        <div id="birthdayList" class="birthday-list"></div>
+      </div>
+
+      <aside id="detailsPanel" class="details-modal hidden">
+        <div class="details-content">
+          <div class="details-title">
+            <div>
+              <p class="eyebrow">STUDENT DETAILS</p>
+              <h2 id="detailNameView">Student</h2>
+              <input type="text" id="detailNameEdit" class="editable-field" placeholder="Name">
+            </div>
+            <div class="details-title-actions">
+              <button id="backToBirthdayBtn" type="button" class="back-to-birthday hidden">← Back to Birthday</button>
+              <button id="closeDetails" type="button" aria-label="Close details">×</button>
+            </div>
+          </div>
+          <div class="detail-grid">
+            <input type="hidden" id="detailId">
+            <div>
+              <span>Class</span>
+              <strong id="detailClassView">-</strong>
+              <input type="text" id="detailClassEdit" class="editable-field" placeholder="Class">
+            </div>
+            <div>
+              <span>Roll Number</span>
+              <strong id="detailRollView">-</strong>
+              <input type="text" id="detailRollEdit" class="editable-field" placeholder="Roll Number">
+            </div>
+            <div>
+              <span>Registration Number</span>
+              <strong id="detailRegView">-</strong>
+              <input type="text" id="detailRegEdit" class="editable-field" placeholder="Registration Number">
+            </div>
+            <div>
+              <span>Phone Number</span>
+              <strong id="detailPhoneView">-</strong>
+              <input type="text" id="detailPhoneEdit" class="editable-field" placeholder="Phone Number">
+            </div>
+            <div>
+              <span>Email</span>
+              <strong id="detailEmailView">-</strong>
+              <input type="text" id="detailEmailEdit" class="editable-field" placeholder="Email">
+            </div>
+            <div>
+              <span>Course Name</span>
+              <strong id="detailCourseView">-</strong>
+              <input type="text" id="detailCourseEdit" class="editable-field" placeholder="Course Name">
+            </div>
+            <div>
+              <span>Parent Name</span>
+              <strong id="detailParentNameView">-</strong>
+              <input type="text" id="detailParentNameEdit" class="editable-field" placeholder="Parent Name">
+            </div>
+            <div>
+              <span>Parent Phone</span>
+              <strong id="detailParentPhoneView">-</strong>
+              <input type="text" id="detailParentPhoneEdit" class="editable-field" placeholder="Parent Phone">
+            </div>
+            <div>
+              <span>Gender</span>
+              <strong id="detailGenderView">-</strong>
+              <input type="text" id="detailGenderEdit" class="editable-field" placeholder="Gender">
+            </div>
+            <div>
+              <span>Date of Birth</span>
+              <strong id="detailDobView">-</strong>
+              <input type="text" id="detailDobEdit" class="editable-field" placeholder="Date of Birth">
+            </div>
+            <div>
+              <span>Blood Group</span>
+              <strong id="detailBloodView">-</strong>
+              <input type="text" id="detailBloodEdit" class="editable-field" placeholder="Blood Group">
+            </div>
+            <div style="grid-column: 1 / -1;">
+              <span>Address</span>
+              <strong id="detailAddressView">-</strong>
+              <input type="text" id="detailAddressEdit" class="editable-field" placeholder="Address">
+            </div>
+          </div>
+          
+          <div class="admin-controls" id="adminControls">
+            <button class="btn-edit" id="btnEditStudent">Edit Student</button>
+            <button class="btn-delete" id="btnDeleteStudent">Delete Student</button>
+          </div>
+          <div class="admin-controls" id="editControls" style="display:none;">
+            <button class="btn-save" id="btnSaveStudent">Save</button>
+            <button class="btn-cancel" id="btnCancelEdit">Cancel</button>
+          </div>
+
+        </div>
+      </aside>
+    </section>
+  </main>
+
+  <script src="/script.js"></script>
+</body>
+
+</html>
