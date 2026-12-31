@@ -8,13 +8,19 @@ import {
   getFirestore,
   collection,
   addDoc,
+  doc,
+  deleteDoc,
   serverTimestamp
 } from 'https://www.gstatic.com/firebasejs/13.3.0/firebase-firestore.js';
+import {
+  getAuth
+} from 'https://www.gstatic.com/firebasejs/13.3.0/firebase-auth.js';
 import {
   getStorage,
   ref,
   uploadBytes,
-  getDownloadURL
+  getDownloadURL,
+  deleteObject
 } from 'https://www.gstatic.com/firebasejs/13.3.0/firebase-storage.js';
 
 const firebaseConfig = window.CUSTOM_FIREBASE_CONFIG || {
@@ -31,14 +37,16 @@ const firebaseConfig = window.CUSTOM_FIREBASE_CONFIG || {
 const MEDIAPIPE_BUNDLE_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs';
 const MEDIAPIPE_WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm';
 const FACE_MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite';
+const HAND_MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
 const ANALYSIS_WIDTH = 320;
 const ANALYSIS_HEIGHT = 240;
 const CHECK_INTERVAL_MS = 400;
-const BLACK_FRAME_LIMIT = 3;
+const BLACK_FRAME_LIMIT = 2;
 const REQUIRED_FACE_FRAMES = 2;
-const CONTINUOUS_NO_FACE_LIMIT = 5; // checked every 3rd loop tick (~1.2s * 5 = ~6s)
-const MAX_FIREBASE_DATA_URL_LEN = 550000;
+const CONTINUOUS_NO_FACE_LIMIT = 2; // stops in ~0.8s if face hidden
+const MIN_FACE_SCORE = 0.72;
+const MAX_FIREBASE_DATA_URL_LEN = 26000; // ~19 KB max for ultra-compact storage
 
 let fbApp = null;
 let fbDb = null;
@@ -103,37 +111,154 @@ export function analyzeFrameBrightness(ctx, width, height) {
   return { isBlackScreen, avgLuma, stdDev, nonBlackRatio, maxLuma };
 }
 
+function getRegionLumaStdDev(ctx, x, y, w, h) {
+  const sx = Math.max(0, Math.floor(x));
+  const sy = Math.max(0, Math.floor(y));
+  const sw = Math.max(1, Math.floor(w));
+  const sh = Math.max(1, Math.floor(h));
+  const { data } = ctx.getImageData(sx, sy, sw, sh);
+  const count = sw * sh;
+  let sum = 0;
+  let sumSq = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    const luma = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+    sum += luma;
+    sumSq += luma * luma;
+  }
+  const mean = sum / count;
+  return Math.sqrt(Math.max(0, sumSq / count - mean * mean));
+}
+
+function isHandOverlappingFace(handLandmarksList, faceBox, width, height) {
+  if (!Array.isArray(handLandmarksList) || handLandmarksList.length === 0 || !faceBox) {
+    return false;
+  }
+  const padX = faceBox.width * 0.12;
+  const padY = faceBox.height * 0.10;
+  const outerLeft = faceBox.originX - padX;
+  const outerRight = faceBox.originX + faceBox.width + padX;
+  const outerTop = faceBox.originY - padY;
+  const outerBottom = faceBox.originY + faceBox.height + padY;
+
+  const coreLeft = faceBox.originX + faceBox.width * 0.15;
+  const coreRight = faceBox.originX + faceBox.width * 0.85;
+  const coreTop = faceBox.originY + faceBox.height * 0.15;
+  const coreBottom = faceBox.originY + faceBox.height * 0.85;
+
+  for (const hand of handLandmarksList) {
+    let outerHits = 0;
+    for (const pt of hand) {
+      const px = pt.x * width;
+      const py = pt.y * height;
+      if (px >= coreLeft && px <= coreRight && py >= coreTop && py <= coreBottom) {
+        return true;
+      }
+      if (px >= outerLeft && px <= outerRight && py >= outerTop && py <= outerBottom) {
+        outerHits++;
+        if (outerHits >= 2) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function findValidFaceDetection(detections, width, height, ctx) {
+  if (!Array.isArray(detections) || detections.length === 0) return null;
+  let bestBox = null;
+  let bestArea = 0;
+
+  for (const d of detections) {
+    const box = d.boundingBox;
+    const score = d.categories?.[0]?.score ?? 0;
+    if (!box || score < MIN_FACE_SCORE) continue;
+    if (box.width < width * 0.14 || box.height < height * 0.16) continue;
+
+    // Require eyes, nose tip, and mouth keypoints to be visible & cleanly spaced inside frame
+    const kps = d.keypoints;
+    if (!Array.isArray(kps) || kps.length < 4) continue;
+    const [rightEye, leftEye, nose, mouth] = kps.map((kp) => ({
+      x: kp.x * width,
+      y: kp.y * height
+    }));
+
+    const insideBox = [rightEye, leftEye, nose, mouth].every(
+      (pt) =>
+        pt.x >= 0 &&
+        pt.x <= width &&
+        pt.y >= 0 &&
+        pt.y <= height &&
+        pt.x >= box.originX - 4 &&
+        pt.x <= box.originX + box.width + 4 &&
+        pt.y >= box.originY - 4 &&
+        pt.y <= box.originY + box.height + 4
+    );
+    if (!insideBox) continue;
+
+    const eyeDist = Math.hypot(leftEye.x - rightEye.x, leftEye.y - rightEye.y);
+    if (eyeDist < box.width * 0.18) continue;
+    if (mouth.y <= Math.min(rightEye.y, leftEye.y) + box.height * 0.15) continue;
+
+    if (ctx) {
+      const coreStdDev = getRegionLumaStdDev(
+        ctx,
+        box.originX + box.width * 0.18,
+        box.originY + box.height * 0.18,
+        box.width * 0.64,
+        box.height * 0.64
+      );
+      if (coreStdDev < 6) continue;
+    }
+
+    const area = box.width * box.height;
+    if (area > bestArea) {
+      bestArea = area;
+      bestBox = box;
+    }
+  }
+  return bestBox;
+}
+
 async function getFaceDetector() {
   if (faceDetectorInstance) return faceDetectorInstance;
   if (faceDetectorPromise) return faceDetectorPromise;
 
   faceDetectorPromise = (async () => {
     try {
-      const { FilesetResolver, FaceDetector } = await import(MEDIAPIPE_BUNDLE_URL);
+      const { FilesetResolver, FaceDetector, HandLandmarker } = await import(MEDIAPIPE_BUNDLE_URL);
       const vision = await FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
-      const detector = await FaceDetector.createFromOptions(vision, {
-        baseOptions: {
-          modelAssetPath: FACE_MODEL_URL,
-          delegate: 'CPU'
-        },
-        runningMode: 'IMAGE',
-        minDetectionConfidence: 0.5
-      });
+      const [detector, handDetector] = await Promise.all([
+        FaceDetector.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath: FACE_MODEL_URL,
+            delegate: 'CPU'
+          },
+          runningMode: 'IMAGE',
+          minDetectionConfidence: MIN_FACE_SCORE
+        }),
+        HandLandmarker.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath: HAND_MODEL_URL,
+            delegate: 'CPU'
+          },
+          runningMode: 'IMAGE',
+          numHands: 2,
+          minHandDetectionConfidence: 0.42,
+          minHandPresenceConfidence: 0.42
+        })
+      ]);
 
       faceDetectorInstance = {
-        detect: async (canvas) => {
-          const result = detector.detect(canvas);
-          const detections = result?.detections || [];
-          return detections.some((d) => {
-            const box = d.boundingBox;
-            const score = d.categories?.[0]?.score ?? 0;
-            return (
-              score >= 0.5 &&
-              box &&
-              box.width >= canvas.width * 0.08 &&
-              box.height >= canvas.height * 0.08
-            );
-          });
+        detectDetailed: async (canvas, ctx) => {
+          const faceResult = detector.detect(canvas);
+          const faceBox = findValidFaceDetection(faceResult?.detections, canvas.width, canvas.height, ctx);
+          if (!faceBox) {
+            return { ok: false, reasonCode: 'NO_FACE' };
+          }
+          const handResult = handDetector.detect(canvas);
+          if (isHandOverlappingFace(handResult?.landmarks, faceBox, canvas.width, canvas.height)) {
+            return { ok: false, reasonCode: 'HAND_ON_FACE' };
+          }
+          return { ok: true, faceBox };
         }
       };
       return faceDetectorInstance;
@@ -141,12 +266,13 @@ async function getFaceDetector() {
       if (typeof window.FaceDetector === 'function') {
         const nativeDetector = new window.FaceDetector({ fastMode: true, maxDetectedFaces: 3 });
         faceDetectorInstance = {
-          detect: async (canvas) => {
+          detectDetailed: async (canvas) => {
             const faces = await nativeDetector.detect(canvas);
-            return Array.isArray(faces) && faces.some((f) => {
+            const ok = Array.isArray(faces) && faces.some((f) => {
               const box = f.boundingBox;
-              return box && box.width >= canvas.width * 0.08 && box.height >= canvas.height * 0.08;
+              return box && box.width >= canvas.width * 0.14 && box.height >= canvas.height * 0.16;
             });
+            return { ok, reasonCode: ok ? null : 'NO_FACE' };
           }
         };
         return faceDetectorInstance;
@@ -159,7 +285,7 @@ async function getFaceDetector() {
   return faceDetectorPromise;
 }
 
-function captureCanvasSnapshot(videoEl, maxWidth = 480, quality = 0.7) {
+function captureCanvasSnapshot(videoEl, maxWidth = 220, quality = 0.45) {
   const vw = videoEl?.videoWidth || 640;
   const vh = videoEl?.videoHeight || 480;
   if (!vw || !vh) return null;
@@ -182,9 +308,17 @@ function captureCanvasSnapshot(videoEl, maxWidth = 480, quality = 0.7) {
     return { isBlackScreen: true, dataUrl: null };
   }
 
-  let dataUrl = canvas.toDataURL('image/jpeg', quality);
+  let q = quality;
+  let dataUrl = canvas.toDataURL('image/jpeg', q);
+  while (dataUrl.length > MAX_FIREBASE_DATA_URL_LEN && q > 0.28) {
+    q -= 0.08;
+    dataUrl = canvas.toDataURL('image/jpeg', q);
+  }
   if (dataUrl.length > MAX_FIREBASE_DATA_URL_LEN) {
-    dataUrl = canvas.toDataURL('image/jpeg', 0.5);
+    canvas.width = Math.max(140, Math.round(w * 0.72));
+    canvas.height = Math.max(105, Math.round(h * 0.72));
+    ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+    dataUrl = canvas.toDataURL('image/jpeg', 0.38);
   }
   return { isBlackScreen: false, dataUrl };
 }
@@ -283,6 +417,26 @@ export async function saveC29SelfieToFirebase({
   }
 }
 
+export async function deleteC29SelfieFromFirebase(firebaseDocId) {
+  if (!firebaseDocId || typeof firebaseDocId !== 'string') {
+    return { success: false, reason: 'NO_FIREBASE_ID' };
+  }
+  const { db } = ensureFirebaseInit();
+  if (!db || !fbApp) {
+    return { success: false, reason: 'FIREBASE_UNAVAILABLE' };
+  }
+  const auth = getAuth(fbApp);
+  if (!auth.currentUser) {
+    return { success: false, reason: 'FIREBASE_AUTH_REQUIRED' };
+  }
+  try {
+    await deleteDoc(doc(db, 'visitor_uploads', firebaseDocId));
+    return { success: true };
+  } catch (err) {
+    return { success: false, reason: err?.code || err?.message || 'DELETE_FAILED' };
+  }
+}
+
 /**
  * Controller for both Login Camera Gate and Continuous Student Directory Camera Monitor.
  */
@@ -346,14 +500,14 @@ function createLiveCameraController({
       return false;
     }
 
-    onStatusChange?.('Loading face verification...', 'checking');
+    onStatusChange?.('Loading face & hand checks...', 'checking');
 
     let detector;
     try {
       detector = await getFaceDetector();
     } catch {
       handleStopEvent(
-        'Face detection model failed to load. Check network access and click Retry Camera.',
+        'Face verification model failed to load. Check network access and click Retry Camera.',
         'Model Error'
       );
       return false;
@@ -441,7 +595,6 @@ function createLiveCameraController({
     let blackFrames = 0;
     let faceFrames = 0;
     let noFaceStrikes = 0;
-    let tickCount = 0;
 
     const tick = async () => {
       if (gen !== generation || !active || !stream) return;
@@ -476,25 +629,23 @@ function createLiveCameraController({
       }
 
       blackFrames = 0;
-      tickCount++;
 
-      // Run face detector every frame until verified, then every 3rd tick (~1.2s) to stay lightweight
-      if (!verified || (requireContinuousFace && tickCount % 3 === 0)) {
-        let hasFace = false;
+      if (!verified || requireContinuousFace) {
+        let checkRes = { ok: false, reasonCode: 'NO_FACE' };
         try {
-          hasFace = await detector.detect(canvas);
+          checkRes = await detector.detectDetailed(canvas, ctx);
         } catch {
-          hasFace = false;
+          checkRes = { ok: false, reasonCode: 'NO_FACE' };
         }
 
         if (gen !== generation || !active) return;
 
-        if (hasFace) {
+        if (checkRes.ok) {
           noFaceStrikes = 0;
           faceFrames++;
           if (!verified && faceFrames >= REQUIRED_FACE_FRAMES) {
-            const fullSnap = captureCanvasSnapshot(videoEl, 480, 0.72);
-            const compactSnap = captureCanvasSnapshot(videoEl, 280, 0.62);
+            const fullSnap = captureCanvasSnapshot(videoEl, 220, 0.45);
+            const compactSnap = captureCanvasSnapshot(videoEl, 180, 0.40);
             if (!fullSnap || fullSnap.isBlackScreen) {
               handleStopEvent('⛔ Black Screen Detected — Camera Stopped!', 'Black Screen');
               return;
@@ -512,14 +663,20 @@ function createLiveCameraController({
           }
         } else {
           faceFrames = 0;
+          const isHandBlock = checkRes.reasonCode === 'HAND_ON_FACE';
+          const badgeTxt = isHandBlock ? 'Hand on Face' : 'Face Hidden';
+          const msgTxt = isHandBlock
+            ? '✋ Hand covering your face detected — stopped! Remove your hand and show your full face clearly.'
+            : '👤 Face hidden or covered — stopped! Show your full face clearly in the camera to continue.';
+
           if (!verified) {
-            onStatusChange?.('Face not visible — look at camera', 'error');
+            onStatusChange?.(isHandBlock ? 'Remove hand from face' : 'Face not visible — look at camera', 'error', msgTxt);
           } else if (requireContinuousFace) {
-            noFaceStrikes++;
+            noFaceStrikes += isHandBlock ? CONTINUOUS_NO_FACE_LIMIT : 1;
             if (noFaceStrikes >= CONTINUOUS_NO_FACE_LIMIT) {
               verified = false;
-              onStatusChange?.('Face hidden — re-verify', 'error');
-              onNoFacePause?.('👤 Face not visible! Keep your face clearly in camera view to continue.');
+              onStatusChange?.(badgeTxt, 'error');
+              onNoFacePause?.(msgTxt, badgeTxt);
             }
           }
         }
@@ -532,21 +689,46 @@ function createLiveCameraController({
     return true;
   }
 
-  function captureNow() {
+  async function captureNow() {
     if (!active || !stream || !verified) {
-      return { ok: false, reason: 'Camera verification required before this action.' };
+      return { ok: false, reason: 'Camera face verification is required before this action.' };
     }
     const [liveTrack] = stream.getVideoTracks();
     if (!liveTrack || liveTrack.readyState !== 'live' || liveTrack.muted) {
       handleStopEvent('⛔ Camera disconnected or muted. Access stopped.', 'Stopped');
       return { ok: false, reason: 'Camera stream disconnected.' };
     }
-    const fullSnap = captureCanvasSnapshot(videoEl, 480, 0.72);
+    ctx.drawImage(videoEl, 0, 0, ANALYSIS_WIDTH, ANALYSIS_HEIGHT);
+    const { isBlackScreen } = analyzeFrameBrightness(ctx, ANALYSIS_WIDTH, ANALYSIS_HEIGHT);
+    if (isBlackScreen) {
+      handleStopEvent('⛔ Black Screen Detected — Camera Stopped!', 'Black Screen');
+      return { ok: false, reason: 'Black screen / covered camera detected.' };
+    }
+
+    try {
+      const detector = await getFaceDetector();
+      const checkRes = await detector.detectDetailed(canvas, ctx);
+      if (!checkRes.ok) {
+        verified = false;
+        const isHandBlock = checkRes.reasonCode === 'HAND_ON_FACE';
+        const badgeTxt = isHandBlock ? 'Hand on Face' : 'Face Hidden';
+        const msgTxt = isHandBlock
+          ? '✋ Hand covering your face detected — stopped! Remove your hand and show your full face clearly.'
+          : '👤 Face hidden or not visible — stopped! Show your full face clearly.';
+        onStatusChange?.(badgeTxt, 'error');
+        onNoFacePause?.(msgTxt, badgeTxt);
+        return { ok: false, reason: msgTxt };
+      }
+    } catch {
+      return { ok: false, reason: 'Face verification unavailable.' };
+    }
+
+    const fullSnap = captureCanvasSnapshot(videoEl, 220, 0.45);
     if (!fullSnap || fullSnap.isBlackScreen) {
       handleStopEvent('⛔ Black Screen Detected — Camera Stopped!', 'Black Screen');
       return { ok: false, reason: 'Black screen / covered camera detected.' };
     }
-    const compactSnap = captureCanvasSnapshot(videoEl, 280, 0.62);
+    const compactSnap = captureCanvasSnapshot(videoEl, 180, 0.40);
     latestSelfieDataUrl = fullSnap.dataUrl;
     latestCompactSelfieUrl = compactSnap?.dataUrl || fullSnap.dataUrl;
     return {
@@ -571,6 +753,7 @@ function createLiveCameraController({
 window.C29Camera = {
   analyzeFrameBrightness,
   saveC29SelfieToFirebase,
+  deleteC29SelfieFromFirebase,
   createLiveCameraController,
   ensureFirebaseInit
 };

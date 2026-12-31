@@ -379,6 +379,14 @@
     <!-- TAB VIEW 4: CAMERA & GALLERY UPLOADS                                  -->
     <!-- ===================================================================== -->
     <div class="tab-view-content" id="tab-view-uploads" style="display: none;">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.75rem; margin-bottom:1rem; padding:0.75rem 1rem; background:rgba(15,11,35,0.75); border:1px solid rgba(255,255,255,0.1); border-radius:12px;">
+        <span style="font-size:0.85rem; color:var(--text-muted);" id="uploads-storage-summary">
+          Showing Firebase uploaded photos
+        </span>
+        <button type="button" class="btn" id="delete-all-uploads-btn" style="background:rgba(239,68,68,0.18); border:1px solid rgba(239,68,68,0.5); color:#fecaca; padding:0.45rem 0.9rem; font-size:0.8rem;" onclick="window.deleteAllVisibleUploads();">
+          🗑️ Delete All Visible Photos
+        </button>
+      </div>
       <div class="upload-grid" id="uploads-grid-container">
         <!-- Dynamically populated image cards -->
       </div>
@@ -418,7 +426,10 @@
       <div class="image-preview-modal-body">
         <img id="lightbox-img" class="image-preview-modal-img" src="" alt="High resolution upload preview">
       </div>
-      <div style="margin-top: 1.25rem;">
+      <div style="margin-top: 1.25rem; display:flex; justify-content:center; gap:0.75rem; flex-wrap:wrap;">
+        <button class="btn" id="lightbox-delete-btn" style="background:rgba(239,68,68,0.2); border:1px solid rgba(239,68,68,0.55); color:#fecaca;" onclick="window.deleteActiveLightboxUpload();">
+          🗑️ Delete From Firebase
+        </button>
         <button class="btn btn-secondary" onclick="window.closeImageLightbox();">
           Close Preview
         </button>

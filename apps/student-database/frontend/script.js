@@ -94,9 +94,9 @@ function buildActivitySummary(payload) {
 async function logActivity(payload) {
   if (!dirCamController || !directoryUnlockedByCam) return;
 
-  const snap = payload.reuseSelfieSnap || dirCamController.captureNow();
+  const snap = payload.reuseSelfieSnap || (await dirCamController.captureNow());
   if (!snap || !snap.ok) {
-    lockDirectoryForCamera(snap?.reason || "⛔ Camera verification required before searching or viewing students.", "Stopped");
+    lockDirectoryForCamera(snap?.reason || "⛔ Camera face verification required before searching or viewing students.", "Stopped");
     return;
   }
 
@@ -196,6 +196,9 @@ function renderStudents(students) {
 }
 
 async function searchStudents() {
+  if (!directoryUnlockedByCam || !dirCamController?.isVerified()) {
+    return;
+  }
   results.innerHTML = `<div class="loading">Searching...</div>`;
   resultCount.textContent = "Searching...";
 
@@ -367,6 +370,9 @@ document.getElementById("btnDeleteStudent").addEventListener("click", async () =
 });
 
 async function loadStudent(id, options = {}) {
+  if (!directoryUnlockedByCam || !dirCamController?.isVerified()) {
+    return;
+  }
   const response = await fetch(`/api/students/${id}`);
   if (!response.ok) {
     if (response.status === 401) {
@@ -610,8 +616,8 @@ async function startDirectoryCameraEnforcement() {
     onBlackScreenStop: (reason, badgeText) => {
       lockDirectoryForCamera(reason, badgeText);
     },
-    onNoFacePause: (reason) => {
-      lockDirectoryForCamera(reason, "Face Hidden");
+    onNoFacePause: (reason, badgeText) => {
+      lockDirectoryForCamera(reason, badgeText || "Face Hidden");
     },
     onFaceVerified: async ({ firebaseSelfie, compactSelfie }) => {
       unlockDirectoryForCamera();

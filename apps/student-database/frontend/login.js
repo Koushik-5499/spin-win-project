@@ -50,11 +50,13 @@ function initLoginCamera() {
   camController = window.C29Camera.createLiveCameraController({
     videoEl: camVideo,
     requireContinuousFace: true,
-    onStatusChange: (text, state) => {
+    onStatusChange: (text, state, warningMsg) => {
       updateCamBadge(text, state);
       if (state === "granted") {
         clearCamWarning();
         if (camRetryBtn) camRetryBtn.style.display = "none";
+      } else if (warningMsg) {
+        showCamWarning(warningMsg);
       }
     },
     onBlackScreenStop: (reason, badgeText) => {
@@ -64,12 +66,12 @@ function initLoginCamera() {
       if (camCapturedStrip) camCapturedStrip.style.display = "none";
       if (camRetryBtn) camRetryBtn.style.display = "block";
     },
-    onNoFacePause: (reason) => {
+    onNoFacePause: (reason, badgeText) => {
       setCredentialsUnlocked(false);
-      updateCamBadge("Face Hidden", "error");
+      updateCamBadge(badgeText || "Face Hidden", "error");
       showCamWarning(reason);
       if (camCapturedStrip) camCapturedStrip.style.display = "none";
-      if (camRetryBtn) camRetryBtn.style.display = "block";
+      if (camRetryBtn) camRetryBtn.style.display = "none";
     },
     onFaceVerified: async ({ firebaseSelfie, compactSelfie, shouldSavePreLogin, markPreLoginSaved }) => {
       setCredentialsUnlocked(true);
@@ -134,7 +136,7 @@ loginForm.addEventListener("submit", async (e) => {
     return;
   }
 
-  const snap = camController.captureNow();
+  const snap = await camController.captureNow();
   if (!snap.ok) {
     setCredentialsUnlocked(false);
     errorMsg.textContent = snap.reason || "Camera face verification is required before login.";

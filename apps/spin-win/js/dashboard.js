@@ -12,7 +12,8 @@ import {
   signOut, 
   onAuthStateChanged, 
   fetchCollectionData, 
-  updateClaimStatus, 
+  updateClaimStatus,
+  deleteVisitorUpload,
   isFirebaseConfigured, 
   collection,
   onSnapshot 
@@ -746,6 +747,7 @@ function renderLocationsTable() {
 // ============================================================================
 const resolvedStorageUrlCache = new Map();
 let renderedUploadsCache = [];
+let activeLightboxIdx = null;
 const SAFE_RASTER_DATA_URL_REGEX = /^data:image\/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
 
 function isHttpUrl(val) {
@@ -790,6 +792,19 @@ function renderUploadsGrid() {
 
   renderedUploadsCache = filtered;
 
+  const summaryEl = document.getElementById('uploads-storage-summary');
+  const deleteAllBtn = document.getElementById('delete-all-uploads-btn');
+  if (summaryEl) {
+    const approxTotalKb = filtered.reduce((acc, u) => {
+      const refStr = String(u.downloadURL || u.fileReference || '');
+      return acc + (refStr.startsWith('data:') ? Math.round((refStr.length * 0.75) / 1024) : 12);
+    }, 0);
+    summaryEl.textContent = `${filtered.length} photo(s) • Approx Firestore size: ~${approxTotalKb} KB`;
+  }
+  if (deleteAllBtn) {
+    deleteAllBtn.style.display = filtered.length > 0 ? 'inline-flex' : 'none';
+  }
+
   if (filtered.length === 0) {
     grid.innerHTML = `<div class="empty-table-state" style="grid-column: 1 / -1;"><div class="empty-state-icon">📷</div>No camera or gallery uploads submitted yet.</div>`;
     return;
@@ -807,6 +822,10 @@ function renderUploadsGrid() {
       pendingResolution.push({ idx, rawRef });
     }
 
+    const sizeLabel = rawRef.startsWith('data:')
+      ? `~${Math.max(1, Math.round((rawRef.length * 0.75) / 1024))} KB`
+      : 'Cloud Storage';
+
     const isC29 = item.sourceApp === 'c29-student-database' || String(item.participantId || '').startsWith('C29-');
     const isCamera = String(item.uploadType || '').toLowerCase().includes('cam') || String(item.uploadType || '').toLowerCase().includes('front') || String(item.uploadType || '').toLowerCase().includes('back');
     const badgeLabel = isC29
@@ -815,7 +834,7 @@ function renderUploadsGrid() {
     const badgeColor = isC29 ? '#f59e0b' : (isCamera ? '#38bdf8' : '#34d399');
 
     return `
-      <div class="upload-card">
+      <div class="upload-card" id="upload-card-${idx}">
         <div class="upload-card-thumb-wrap" onclick="window.openImageLightboxByIndex(${idx})">
           <img id="upload-thumb-${idx}"
                src="${escapeHtml(initialSrc)}" 
@@ -832,6 +851,10 @@ function renderUploadsGrid() {
           ${item.activitySummary ? `<span style="font-size:0.78rem; color:#fde68a; line-height:1.3;">${escapeHtml(item.activitySummary)}</span>` : ''}
           <span class="upload-card-date">${formatDateTime(item.uploadedAt)}</span>
           <span style="font-size:0.75rem; color:var(--text-dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(item.fileName || 'image.jpg')}</span>
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-top:0.4rem; padding-top:0.4rem; border-top:1px solid rgba(255,255,255,0.08); gap:0.5rem;">
+            <span style="font-size:0.72rem; color:#94a3b8;">${sizeLabel}</span>
+            <button type="button" class="btn-table-action reject" style="padding:0.25rem 0.65rem; font-size:0.74rem;" onclick="event.stopPropagation(); window.deleteUploadCard(${idx});">🗑️ Delete</button>
+          </div>
         </div>
       </div>
     `;
@@ -849,9 +872,48 @@ function renderUploadsGrid() {
   });
 }
 
+window.deleteUploadCard = async function(idx) {
+  const item = renderedUploadsCache[Number(idx)];
+  if (!item) return;
+  const label = item.activitySummary || item.fileName || item.participantId || 'this photo';
+  if (!confirm(`Delete "${label}" permanently from Firebase?`)) return;
+
+  try {
+    await deleteVisitorUpload(item);
+    allUploads = allUploads.filter((u) => u !== item && (!item.id || u.id !== item.id));
+    computeAndRenderMetrics();
+    renderUploadsGrid();
+  } catch (err) {
+    alert(`Failed to delete photo from Firebase: ${err?.message || err}`);
+  }
+};
+
+window.deleteAllVisibleUploads = async function() {
+  if (!renderedUploadsCache.length) return;
+  const count = renderedUploadsCache.length;
+  if (!confirm(`Permanently delete ALL ${count} visible photo(s) from Firebase Firestore? This cannot be undone.`)) return;
+
+  const toDelete = [...renderedUploadsCache];
+  let deleted = 0;
+  let failed = 0;
+  for (const item of toDelete) {
+    try {
+      await deleteVisitorUpload(item);
+      deleted++;
+    } catch {
+      failed++;
+    }
+  }
+  await loadAllDashboardData();
+  if (failed > 0) {
+    alert(`Deleted ${deleted} photo(s). ${failed} photo(s) failed to delete.`);
+  }
+};
+
 window.openImageLightboxByIndex = async function(idx) {
   const item = renderedUploadsCache[Number(idx)];
   if (!item) return;
+  activeLightboxIdx = Number(idx);
   const rawRef = String(item.downloadURL || item.fileReference || '').trim();
   const modal = document.getElementById('image-lightbox-modal');
   const modalImg = document.getElementById('lightbox-img');
@@ -862,6 +924,13 @@ window.openImageLightboxByIndex = async function(idx) {
 
   modalImg.src = resolvedUrl;
   modal.classList.add('active');
+};
+
+window.deleteActiveLightboxUpload = async function() {
+  if (activeLightboxIdx === null) return;
+  const idx = activeLightboxIdx;
+  window.closeImageLightbox();
+  await window.deleteUploadCard(idx);
 };
 
 window.openImageLightbox = async function(imgRef) {

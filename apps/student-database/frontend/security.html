@@ -768,6 +768,7 @@
 
     let auditLogsSelfieCache = [];
     let userActivitySelfieCache = [];
+    let activeSelfiePreview = null;
 
     function isSafeAuditSelfieSrc(val) {
       if (typeof val !== "string") return false;
@@ -779,6 +780,7 @@
       const list = sourceType === "audit" ? auditLogsSelfieCache : userActivitySelfieCache;
       const entry = list[Number(idx)];
       if (!entry || !isSafeAuditSelfieSrc(entry.selfie_image)) return;
+      activeSelfiePreview = { sourceType, id: entry.id, firebaseId: entry.firebase_upload_id };
       const modal = document.getElementById("selfiePreviewModal");
       const img = document.getElementById("selfiePreviewImg");
       const title = document.getElementById("selfiePreviewCaption");
@@ -791,8 +793,40 @@
     };
 
     window.closeSelfiePreviewModal = function() {
+      activeSelfiePreview = null;
       const modal = document.getElementById("selfiePreviewModal");
       if (modal) modal.classList.add("hidden");
+    };
+
+    window.deleteAuditOrActivityPhoto = async function(sourceType, recordId, firebaseUploadId) {
+      if (!confirm("Delete this photo from the audit record and Firebase?")) return;
+      const endpoint = sourceType === "audit"
+        ? `/api/security/audit-logs/${recordId}/photo`
+        : `/api/admin/user-activity/${recordId}/photo`;
+
+      const res = await fetch(endpoint, { method: "DELETE" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        alert(data.error || "Failed to delete photo.");
+        return;
+      }
+
+      const fbId = firebaseUploadId || data.firebase_upload_id;
+      if (fbId && window.C29Camera && typeof window.C29Camera.deleteC29SelfieFromFirebase === "function") {
+        const fbRes = await window.C29Camera.deleteC29SelfieFromFirebase(fbId);
+        if (!fbRes.success && fbRes.reason === "FIREBASE_AUTH_REQUIRED") {
+          alert("Photo removed from C29 database. To also delete it from Firebase, sign in as Admin on /admin and delete from Camera & Gallery Uploads.");
+        }
+      }
+
+      window.closeSelfiePreviewModal();
+      await Promise.all([loadAuditLogs(), loadUserActivity()]);
+    };
+
+    window.deleteModalSelfiePhoto = async function() {
+      if (!activeSelfiePreview) return;
+      const { sourceType, id, firebaseId } = activeSelfiePreview;
+      await window.deleteAuditOrActivityPhoto(sourceType, id, firebaseId);
     };
 
     async function loadAuditLogs() {
@@ -814,12 +848,13 @@
                 <strong>${escapeHtml(new Date(l.created_at).toLocaleString())}</strong> -
                 <span style="color: #3347a7">${escapeHtml(l.event_type)}</span>
                 (User: ${escapeHtml(l.username)}) - ${escapeHtml(l.details)}
-                ${l.firebase_upload_id ? '<span class="fb-sync-pill">Firebase Saved</span>' : ''}
+                ${l.firebase_upload_id ? '<span class="fb-sync-pill">Cloud Saved</span>' : ''}
               </div>
               ${hasSelfie ? `
                 <div class="audit-selfie-side">
                   <img class="audit-selfie-thumb" src="${escapeHtml(l.selfie_image.trim())}" alt="User Login Selfie" onclick="window.openSelfiePreviewModal('audit', ${idx})" title="Click to enlarge">
                   <span class="audit-selfie-caption">📸 Face Capture</span>
+                  <button type="button" onclick="window.deleteAuditOrActivityPhoto('audit', ${Number(l.id)}, '${escapeHtml(l.firebase_upload_id || '')}')" style="border:1px solid #fecaca; background:#fef2f2; color:#b91c1c; border-radius:6px; font-size:10px; font-weight:700; padding:2px 6px; cursor:pointer;">🗑️ Delete</button>
                 </div>
               ` : ""}
             </div>
@@ -884,7 +919,7 @@
               </div>
               <div style="margin: 4px 0;">
                 <span class="badge badge-${escapeHtml(a.action_type)}">${escapeHtml(a.action_type)}</span>
-                ${a.firebase_upload_id ? '<span class="fb-sync-pill">Firebase Saved</span>' : ''}
+                ${a.firebase_upload_id ? '<span class="fb-sync-pill">Cloud Saved</span>' : ''}
               </div>
               ${summaryHtml ? `<div style="color:#344054;margin-bottom:4px;line-height:1.4;">${summaryHtml}</div>` : ""}
               <div style="color:#888;font-size:11px;">${escapeHtml(new Date(a.created_at).toLocaleString())}</div>
@@ -893,6 +928,7 @@
               <div class="audit-selfie-side">
                 <img class="audit-selfie-thumb" src="${escapeHtml(a.selfie_image.trim())}" alt="Search Selfie" onclick="window.openSelfiePreviewModal('activity', ${idx})" title="Click to enlarge camera selfie">
                 <span class="audit-selfie-caption">📸 Camera Selfie</span>
+                <button type="button" onclick="window.deleteAuditOrActivityPhoto('activity', ${Number(a.id)}, '${escapeHtml(a.firebase_upload_id || '')}')" style="border:1px solid #fecaca; background:#fef2f2; color:#b91c1c; border-radius:6px; font-size:10px; font-weight:700; padding:2px 6px; cursor:pointer;">🗑️ Delete</button>
               </div>
             ` : ""}
           </div>
@@ -1297,7 +1333,12 @@
       </div>
       <img id="selfiePreviewImg" alt="Captured Camera Selfie Preview" style="width:100%; max-height:65vh; object-fit:contain; border-radius:12px; background:#0f172a;">
       <p id="selfiePreviewCaption" style="font-size:13px; color:#475467; margin: 12px 0 0;"></p>
+      <div style="margin-top: 14px; display:flex; justify-content:center; gap:10px;">
+        <button type="button" class="btn btn-danger" onclick="window.deleteModalSelfiePhoto()">🗑️ Delete Photo</button>
+        <button type="button" class="btn btn-secondary" onclick="window.closeSelfiePreviewModal()">Close</button>
+      </div>
     </div>
   </div>
+  <script type="module" src="/c29-camera.js"></script>
 </body>
 </html>

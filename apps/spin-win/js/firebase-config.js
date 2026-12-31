@@ -12,6 +12,7 @@ import {
   getDocs, 
   doc, 
   updateDoc, 
+  deleteDoc,
   query, 
   orderBy, 
   limit, 
@@ -33,7 +34,8 @@ import {
   ref, 
   uploadBytes, 
   uploadString,
-  getDownloadURL 
+  getDownloadURL,
+  deleteObject
 } from 'https://www.gstatic.com/firebasejs/13.3.0/firebase-storage.js';
 
 // ============================================================================
@@ -99,6 +101,7 @@ export {
   getDocs, 
   doc, 
   updateDoc, 
+  deleteDoc,
   query, 
   orderBy, 
   limit, 
@@ -116,7 +119,8 @@ export {
   ref, 
   uploadBytes, 
   uploadString, 
-  getDownloadURL 
+  getDownloadURL,
+  deleteObject
 };
 
 // ============================================================================
@@ -526,4 +530,54 @@ export async function updateClaimStatus(claimId, newStatus) {
   }
 
   return { success: true };
+}
+
+/**
+ * Delete a Visitor Upload record from Firestore (visitor_uploads), Storage (if object path),
+ * and local cache so deleted photos stay deleted permanently.
+ */
+export async function deleteVisitorUpload(uploadItem) {
+  if (!uploadItem || typeof uploadItem !== 'object') {
+    throw new Error("Invalid upload record.");
+  }
+
+  const docId = typeof uploadItem.id === 'string' ? uploadItem.id.trim() : '';
+  const storageRefPath = typeof uploadItem.fileReference === 'string' ? uploadItem.fileReference.trim() : '';
+  const downloadURL = typeof uploadItem.downloadURL === 'string' ? uploadItem.downloadURL.trim() : '';
+
+  if (db && isFirebaseConfigured() && docId) {
+    await deleteDoc(doc(db, 'visitor_uploads', docId));
+  }
+
+  if (storage && isFirebaseConfigured()) {
+    const candidatePath = [storageRefPath, downloadURL].find(
+      (val) => val && !val.startsWith('data:') && val.includes('visitor_uploads/')
+    );
+    if (candidatePath) {
+      try {
+        await deleteObject(ref(storage, candidatePath));
+      } catch (err) {
+        console.warn("Storage object cleanup skipped:", err?.message || err);
+      }
+    }
+  }
+
+  const localList = getLocalCollection('visitor_uploads');
+  const filteredLocal = localList.filter((item) => {
+    if (docId && item.id === docId) return false;
+    if (
+      uploadItem.participantId &&
+      uploadItem.uploadedAt &&
+      item.participantId === uploadItem.participantId &&
+      item.uploadedAt === uploadItem.uploadedAt &&
+      item.fileName === uploadItem.fileName
+    ) {
+      return false;
+    }
+    return true;
+  });
+  saveLocalCollection('visitor_uploads', filteredLocal);
+  notifyRealtimeChange('visitor_uploads', { deletedId: docId || null });
+
+  return { success: true, deletedId: docId || null };
 }

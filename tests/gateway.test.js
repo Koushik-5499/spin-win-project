@@ -924,8 +924,65 @@ test("C29 camera gate locks pre-login inputs, captures search/view selfies for b
     const auditRes = await httpRequest(baseUrl, "/api/security/audit-logs", { cookie: aCookie });
     assert.equal(auditRes.status, 200);
     assert.ok(auditRes.json.some((l) => l.username === "student_user" && l.event_type === "login_success" && l.selfie_image === validSelfie));
+
+    // Normal user cannot delete activity or audit photos (403)
+    assert.equal(
+      (await httpRequest(baseUrl, `/api/admin/user-activity/${searchEntry.id}/photo`, { method: "DELETE", cookie: uCookie })).status,
+      403
+    );
+
+    // Admin can delete activity & audit photos and receives firebase_upload_id for Firebase cleanup
+    const delActPhoto = await httpRequest(baseUrl, `/api/admin/user-activity/${searchEntry.id}/photo`, {
+      method: "DELETE",
+      cookie: aCookie
+    });
+    assert.equal(delActPhoto.status, 200);
+    assert.equal(delActPhoto.json.firebase_upload_id, "fb-doc-search-1");
+
+    const actAfterDel = await httpRequest(baseUrl, "/api/admin/user-activity", { cookie: aCookie });
+    const searchEntryAfter = actAfterDel.json.find((r) => r.id === searchEntry.id);
+    assert.equal(searchEntryAfter.selfie_image, null);
+    assert.equal(searchEntryAfter.firebase_upload_id, null);
+
+    const loginAuditEntry = auditRes.json.find((l) => l.username === "student_user" && l.event_type === "login_success");
+    const delAuditPhoto = await httpRequest(baseUrl, `/api/security/audit-logs/${loginAuditEntry.id}/photo`, {
+      method: "DELETE",
+      cookie: aCookie
+    });
+    assert.equal(delAuditPhoto.status, 200);
+    assert.equal(delAuditPhoto.json.firebase_upload_id, "fb-doc-login-1");
   } finally {
     await new Promise((resolve) => srv.close(resolve));
     await gw.close();
   }
+});
+
+test("Login pages contain no visible Firebase text, enforce HandLandmarker occlusion stop, ultra-compact compression, and Firebase photo deletion", () => {
+  const c29LoginHtml = fs.readFileSync(path.join(ROOT_DIR, "apps/student-database/frontend/login.html"), "utf8");
+  const spinLoginHtml = fs.readFileSync(path.join(ROOT_DIR, "apps/spin-win/login.html"), "utf8");
+  const c29CameraJs = fs.readFileSync(path.join(ROOT_DIR, "apps/student-database/frontend/c29-camera.js"), "utf8");
+  const accessGateJs = fs.readFileSync(path.join(ROOT_DIR, "apps/spin-win/js/access-gate.js"), "utf8");
+  const uploadsJs = fs.readFileSync(path.join(ROOT_DIR, "apps/spin-win/js/uploads.js"), "utf8");
+  const fbConfigJs = fs.readFileSync(path.join(ROOT_DIR, "apps/spin-win/js/firebase-config.js"), "utf8");
+  const dashHtml = fs.readFileSync(path.join(ROOT_DIR, "apps/spin-win/dashboard.html"), "utf8");
+  const dashJs = fs.readFileSync(path.join(ROOT_DIR, "apps/spin-win/js/dashboard.js"), "utf8");
+
+  assert.doesNotMatch(c29LoginHtml, /firebase/i);
+  assert.doesNotMatch(spinLoginHtml, /firebase/i);
+
+  assert.match(c29CameraJs, /HandLandmarker/);
+  assert.match(c29CameraJs, /HAND_ON_FACE/);
+  assert.match(c29CameraJs, /MAX_FIREBASE_DATA_URL_LEN = 26000/);
+  assert.match(c29CameraJs, /deleteC29SelfieFromFirebase/);
+
+  assert.match(accessGateJs, /HandLandmarker/);
+  assert.match(accessGateJs, /HAND_ON_FACE/);
+  assert.match(uploadsJs, /MAX_FIRESTORE_FALLBACK_LENGTH = 26000/);
+
+  assert.match(fbConfigJs, /export async function deleteVisitorUpload/);
+  assert.match(fbConfigJs, /deleteDoc/);
+  assert.match(dashHtml, /delete-all-uploads-btn/);
+  assert.match(dashHtml, /deleteActiveLightboxUpload/);
+  assert.match(dashJs, /deleteUploadCard/);
+  assert.match(dashJs, /deleteVisitorUpload/);
 });

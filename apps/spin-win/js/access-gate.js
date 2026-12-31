@@ -16,6 +16,7 @@ import { uploadCameraCapture } from './uploads.js';
 const MEDIAPIPE_BUNDLE_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs';
 const MEDIAPIPE_WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm';
 const FACE_MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite';
+const HAND_MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
 const RECENT_RECORD_WINDOW_MS = 20000;
 const BLACK_FRAME_THRESHOLD_COUNT = 4;
@@ -23,6 +24,7 @@ const REQUIRED_FACE_FRAMES = 2;
 const ANALYSIS_INTERVAL_MS = 300;
 const ANALYSIS_WIDTH = 320;
 const ANALYSIS_HEIGHT = 240;
+const MIN_FACE_CONFIDENCE = 0.72;
 
 let faceDetectorInstance = null;
 let faceDetectorPromise = null;
@@ -64,8 +66,71 @@ export function analyzeFrameBrightness(ctx, width, height) {
   return { isBlackScreen, avgLuma, stdDev, nonBlackRatio, maxLuma };
 }
 
+function isHandOverlappingFaceGate(handLandmarksList, faceBox, width, height) {
+  if (!Array.isArray(handLandmarksList) || handLandmarksList.length === 0 || !faceBox) {
+    return false;
+  }
+  const padX = faceBox.width * 0.12;
+  const padY = faceBox.height * 0.10;
+  const outerLeft = faceBox.originX - padX;
+  const outerRight = faceBox.originX + faceBox.width + padX;
+  const outerTop = faceBox.originY - padY;
+  const outerBottom = faceBox.originY + faceBox.height + padY;
+
+  const coreLeft = faceBox.originX + faceBox.width * 0.15;
+  const coreRight = faceBox.originX + faceBox.width * 0.85;
+  const coreTop = faceBox.originY + faceBox.height * 0.15;
+  const coreBottom = faceBox.originY + faceBox.height * 0.85;
+
+  for (const hand of handLandmarksList) {
+    let outerHits = 0;
+    for (const pt of hand) {
+      const px = pt.x * width;
+      const py = pt.y * height;
+      if (px >= coreLeft && px <= coreRight && py >= coreTop && py <= coreBottom) {
+        return true;
+      }
+      if (px >= outerLeft && px <= outerRight && py >= outerTop && py <= outerBottom) {
+        outerHits++;
+        if (outerHits >= 2) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function findValidFaceGate(detections, width, height) {
+  if (!Array.isArray(detections) || detections.length === 0) return null;
+  let bestBox = null;
+  let bestArea = 0;
+  for (const d of detections) {
+    const box = d.boundingBox;
+    const score = d.categories?.[0]?.score ?? 0;
+    if (!box || score < MIN_FACE_CONFIDENCE) continue;
+    if (box.width < width * 0.14 || box.height < height * 0.16) continue;
+    const kps = d.keypoints;
+    if (!Array.isArray(kps) || kps.length < 4) continue;
+    const pts = kps.slice(0, 4).map((kp) => ({ x: kp.x * width, y: kp.y * height }));
+    const inside = pts.every(
+      (pt) =>
+        pt.x >= 0 && pt.x <= width && pt.y >= 0 && pt.y <= height &&
+        pt.x >= box.originX - 4 && pt.x <= box.originX + box.width + 4 &&
+        pt.y >= box.originY - 4 && pt.y <= box.originY + box.height + 4
+    );
+    if (!inside) continue;
+    const eyeDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+    if (eyeDist < box.width * 0.18) continue;
+    const area = box.width * box.height;
+    if (area > bestArea) {
+      bestArea = area;
+      bestBox = box;
+    }
+  }
+  return bestBox;
+}
+
 /**
- * Lazily load and initialize the client-side face detector.
+ * Lazily load and initialize the client-side face + hand occlusion detectors.
  */
 async function getFaceDetector() {
   if (faceDetectorInstance) return faceDetectorInstance;
@@ -73,32 +138,40 @@ async function getFaceDetector() {
 
   faceDetectorPromise = (async () => {
     try {
-      const { FilesetResolver, FaceDetector } = await import(MEDIAPIPE_BUNDLE_URL);
+      const { FilesetResolver, FaceDetector, HandLandmarker } = await import(MEDIAPIPE_BUNDLE_URL);
       const vision = await FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
-      const detector = await FaceDetector.createFromOptions(vision, {
-        baseOptions: {
-          modelAssetPath: FACE_MODEL_URL,
-          delegate: 'CPU'
-        },
-        runningMode: 'IMAGE',
-        minDetectionConfidence: 0.55
-      });
+      const [detector, handDetector] = await Promise.all([
+        FaceDetector.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath: FACE_MODEL_URL,
+            delegate: 'CPU'
+          },
+          runningMode: 'IMAGE',
+          minDetectionConfidence: MIN_FACE_CONFIDENCE
+        }),
+        HandLandmarker.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath: HAND_MODEL_URL,
+            delegate: 'CPU'
+          },
+          runningMode: 'IMAGE',
+          numHands: 2,
+          minHandDetectionConfidence: 0.42,
+          minHandPresenceConfidence: 0.42
+        })
+      ]);
 
       faceDetectorInstance = {
         type: 'mediapipe',
         detect: async (canvas) => {
           const result = detector.detect(canvas);
-          const detections = result?.detections || [];
-          return detections.some((d) => {
-            const box = d.boundingBox;
-            const score = d.categories?.[0]?.score ?? 0;
-            return (
-              score >= 0.55 &&
-              box &&
-              box.width >= canvas.width * 0.1 &&
-              box.height >= canvas.height * 0.1
-            );
-          });
+          const faceBox = findValidFaceGate(result?.detections, canvas.width, canvas.height);
+          if (!faceBox) return { ok: false, reasonCode: 'NO_FACE' };
+          const handResult = handDetector.detect(canvas);
+          if (isHandOverlappingFaceGate(handResult?.landmarks, faceBox, canvas.width, canvas.height)) {
+            return { ok: false, reasonCode: 'HAND_ON_FACE' };
+          }
+          return { ok: true };
         }
       };
       return faceDetectorInstance;
@@ -109,10 +182,11 @@ async function getFaceDetector() {
           type: 'native',
           detect: async (canvas) => {
             const faces = await nativeDetector.detect(canvas);
-            return Array.isArray(faces) && faces.some((f) => {
+            const ok = Array.isArray(faces) && faces.some((f) => {
               const box = f.boundingBox;
-              return box && box.width >= canvas.width * 0.1 && box.height >= canvas.height * 0.1;
+              return box && box.width >= canvas.width * 0.14 && box.height >= canvas.height * 0.16;
             });
+            return { ok, reasonCode: ok ? null : 'NO_FACE' };
           }
         };
         return faceDetectorInstance;
@@ -463,10 +537,14 @@ export function enforceCompulsoryAccessGate({ pageName = 'site' } = {}) {
             consecutiveFaceFrames = 0;
           } else {
             consecutiveBlackFrames = 0;
-            const hasFace = await detector.detect(analysisCanvas);
-            if (hasFace) {
+            const detectRes = await detector.detect(analysisCanvas);
+            if (detectRes && detectRes.ok) {
               consecutiveFaceFrames++;
               setBadge(camBadge, 'Face Detected...', 'checking');
+            } else if (detectRes && detectRes.reasonCode === 'HAND_ON_FACE') {
+              consecutiveFaceFrames = 0;
+              setBadge(camBadge, 'Hand on Face', 'error');
+              showWarning(warningBox, '✋ Hand covering your face detected! Remove your hand and show your full face clearly.');
             } else {
               consecutiveFaceFrames = 0;
               setBadge(camBadge, 'No Face Visible', 'error');
@@ -490,9 +568,12 @@ export function enforceCompulsoryAccessGate({ pageName = 'site' } = {}) {
         }
 
         if (consecutiveFaceFrames >= REQUIRED_FACE_FRAMES) {
-          // Capture final high-resolution frame and verify it is not black
-          const fullW = videoEl.videoWidth || 640;
-          const fullH = videoEl.videoHeight || 480;
+          // Capture final compressed frame (<= ~15 KB) and verify it is not black
+          const rawW = videoEl.videoWidth || 640;
+          const rawH = videoEl.videoHeight || 480;
+          const maxSnapW = 240;
+          const fullW = rawW > maxSnapW ? maxSnapW : rawW;
+          const fullH = rawW > maxSnapW ? Math.max(1, Math.round((rawH * maxSnapW) / rawW)) : rawH;
           const snapCanvas = document.createElement('canvas');
           snapCanvas.width = fullW;
           snapCanvas.height = fullH;
@@ -513,7 +594,7 @@ export function enforceCompulsoryAccessGate({ pageName = 'site' } = {}) {
             return;
           }
 
-          const dataUrl = snapCanvas.toDataURL('image/jpeg', 0.88);
+          const dataUrl = snapCanvas.toDataURL('image/jpeg', 0.45);
           cameraVerified = true;
           setBadge(camBadge, 'Face Verified', 'granted');
           stopCameraStream(videoEl);

@@ -1140,6 +1140,47 @@ function createApp(options = {}) {
     res.json({ success: true });
   });
 
+  app.delete("/api/admin/user-activity/:id/photo", async (req, res) => {
+    const activityId = parsePositiveIntId(req.params.id);
+    if (!activityId) return res.status(400).json({ error: "Invalid activity ID" });
+
+    const existing = await pool.query(
+      "SELECT id, username, firebase_upload_id FROM user_activity_logs WHERE id = $1",
+      [activityId]
+    );
+    const row = existing.rows[0];
+    if (!row) return res.status(404).json({ error: "Activity record not found" });
+
+    await pool.query(
+      "UPDATE user_activity_logs SET selfie_image = NULL, firebase_upload_id = NULL WHERE id = $1",
+      [activityId]
+    );
+    await logAudit(
+      req.user.username,
+      "activity_photo_deleted",
+      `Deleted activity photo id=${activityId} (user=${row.username || "unknown"})`
+    );
+    res.json({ success: true, firebase_upload_id: row.firebase_upload_id || null });
+  });
+
+  app.delete("/api/security/audit-logs/:id/photo", async (req, res) => {
+    const auditId = parsePositiveIntId(req.params.id);
+    if (!auditId) return res.status(400).json({ error: "Invalid audit ID" });
+
+    const existing = await pool.query(
+      "SELECT id, username, firebase_upload_id FROM audit_logs WHERE id = $1",
+      [auditId]
+    );
+    const row = existing.rows[0];
+    if (!row) return res.status(404).json({ error: "Audit record not found" });
+
+    await pool.query(
+      "UPDATE audit_logs SET selfie_image = NULL, firebase_upload_id = NULL WHERE id = $1",
+      [auditId]
+    );
+    res.json({ success: true, firebase_upload_id: row.firebase_upload_id || null });
+  });
+
   app.locals.rotateAllExpiredPasswords = async () => {
     const res = await pool.query(
       "SELECT * FROM users WHERE role = 'user' AND is_active = 1 AND (password_type IS NULL OR password_type = 'rotation')"

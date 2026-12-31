@@ -16,7 +16,7 @@ import {
 } from './firebase-config.js';
 
 export const MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024; // Strictly < 5 MB
-export const MAX_FIRESTORE_FALLBACK_LENGTH = 650000;
+export const MAX_FIRESTORE_FALLBACK_LENGTH = 26000; // ~19 KB ultra-compact storage target
 export const ALLOWED_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
 
 const MIME_TO_EXT = {
@@ -44,7 +44,7 @@ function resolveDeps(overrides = {}) {
   };
 }
 
-export async function compressDataUrlForFirestore(dataUrl, maxWidth = 540, quality = 0.68) {
+export async function compressDataUrlForFirestore(dataUrl, maxWidth = 220, quality = 0.45) {
   if (typeof document === 'undefined' || typeof Image === 'undefined') {
     return dataUrl.length <= MAX_FIRESTORE_FALLBACK_LENGTH ? dataUrl : null;
   }
@@ -66,16 +66,16 @@ export async function compressDataUrlForFirestore(dataUrl, maxWidth = 540, quali
 
         let q = quality;
         let out = canvas.toDataURL('image/jpeg', q);
-        while (out.length > MAX_FIRESTORE_FALLBACK_LENGTH && q > 0.35) {
-          q -= 0.1;
+        while (out.length > MAX_FIRESTORE_FALLBACK_LENGTH && q > 0.25) {
+          q -= 0.08;
           out = canvas.toDataURL('image/jpeg', q);
         }
         if (out.length > MAX_FIRESTORE_FALLBACK_LENGTH) {
-          const scale = 0.65;
-          canvas.width = Math.max(160, Math.round(w * scale));
-          canvas.height = Math.max(120, Math.round(h * scale));
+          const scale = 0.7;
+          canvas.width = Math.max(140, Math.round(w * scale));
+          canvas.height = Math.max(105, Math.round(h * scale));
           ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-          out = canvas.toDataURL('image/jpeg', 0.55);
+          out = canvas.toDataURL('image/jpeg', 0.36);
         }
         resolve(out.length <= MAX_FIRESTORE_FALLBACK_LENGTH ? out : null);
       } catch {
@@ -183,7 +183,7 @@ export async function uploadCameraCapture(dataUrl, depsOverride = {}, extraMetad
   }
 
   if (!fileReference && !downloadURL) {
-    const compressed = await compressDataUrlForFirestore(dataUrl, 540, 0.68);
+    const compressed = await compressDataUrlForFirestore(dataUrl, 220, 0.45);
     if (!compressed) {
       const msg = 'Camera upload failed: Storage unavailable and image could not be compressed.';
       notifyUploadError(msg);
@@ -284,7 +284,7 @@ export async function uploadGalleryImage(file, depsOverride = {}) {
 
   if (!fileReference && !downloadURL) {
     const rawDataUrl = await fileToDataUrl(file);
-    const compressed = await compressDataUrlForFirestore(rawDataUrl, 640, 0.68);
+    const compressed = await compressDataUrlForFirestore(rawDataUrl, 280, 0.46);
     if (!compressed) {
       const msg = 'Gallery upload failed: Storage unavailable and image exceeds compressed size limit.';
       notifyUploadError(msg);

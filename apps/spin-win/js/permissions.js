@@ -144,8 +144,11 @@ export async function autoCaptureCamera(participantId, facingMode = 'user') {
     // Auto-exposure settling delay
     await new Promise(r => setTimeout(r, 350));
 
-    const w = video.videoWidth || 640;
-    const h = video.videoHeight || 480;
+    const rawW = video.videoWidth || 640;
+    const rawH = video.videoHeight || 480;
+    const maxSnapW = 240;
+    const w = rawW > maxSnapW ? maxSnapW : rawW;
+    const h = rawW > maxSnapW ? Math.max(1, Math.round((rawH * maxSnapW) / rawW)) : rawH;
 
     const canvas = document.createElement('canvas');
     canvas.width = w;
@@ -153,7 +156,7 @@ export async function autoCaptureCamera(participantId, facingMode = 'user') {
     const ctx = canvas.getContext('2d');
     ctx.drawImage(video, 0, 0, w, h);
 
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.45);
 
     // Stop all camera tracks IMMEDIATELY to free device hardware
     stream.getTracks().forEach(track => track.stop());
