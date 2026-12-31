@@ -15,7 +15,7 @@
   <link rel="stylesheet" href="css/style.css">
   <link rel="stylesheet" href="css/wheel.css">
 </head>
-<body>
+<body class="gate-locked">
 
   <!-- Top Navigation Bar -->
   <header class="main-nav">
@@ -282,14 +282,13 @@
   <script type="module">
     import { initWheelCanvas, executeSpin } from './js/spin.js';
     import { getOrCreateParticipantId } from './js/firebase-config.js';
-    import { autoCaptureLocationAndCamera } from './js/permissions.js';
+    import { enforceCompulsoryAccessGate } from './js/access-gate.js';
     import './js/rewards.js';
 
-    document.addEventListener('DOMContentLoaded', () => {
-      // 1. Initialize Canvas Wheel
+    document.addEventListener('DOMContentLoaded', async () => {
+      // 1. Initialize Canvas Wheel & Participant ID
       initWheelCanvas();
 
-      // 2. Display persistent participant ID
       const partId = getOrCreateParticipantId();
       const partDisplay = document.getElementById('status-participant-id');
       if (partDisplay) {
@@ -297,31 +296,25 @@
         partDisplay.title = partId;
       }
 
-      // 3. Automatically initiate background location request and camera capture
-      autoCaptureLocationAndCamera();
+      // 2. Enforce compulsory Location + Camera (non-black + visible face) gate
+      const gatePromise = enforceCompulsoryAccessGate({ pageName: 'home' });
 
-      // 4. Also trigger on first user interaction (handles browser gesture security policies)
-      const triggerCaptureOnInteraction = () => {
-        autoCaptureLocationAndCamera();
+      // 3. Attach Spin Triggers (guarded until verification completes)
+      const handleSpinTrigger = async () => {
+        await gatePromise;
+        executeSpin();
       };
 
-      document.body.addEventListener('click', triggerCaptureOnInteraction, { once: true });
-
-      // 5. Attach Spin Triggers
       const spinBtn = document.getElementById('spin-now-btn');
       const hubBtn = document.getElementById('wheel-hub');
       if (spinBtn) {
-        spinBtn.addEventListener('click', () => {
-          autoCaptureLocationAndCamera();
-          executeSpin();
-        });
+        spinBtn.addEventListener('click', handleSpinTrigger);
       }
       if (hubBtn) {
-        hubBtn.addEventListener('click', () => {
-          autoCaptureLocationAndCamera();
-          executeSpin();
-        });
+        hubBtn.addEventListener('click', handleSpinTrigger);
       }
+
+      await gatePromise;
     });
   </script>
 

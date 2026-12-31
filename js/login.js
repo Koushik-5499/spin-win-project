@@ -12,8 +12,10 @@ import {
   onAuthStateChanged, 
   isFirebaseConfigured 
 } from './firebase-config.js';
+import { enforceCompulsoryAccessGate } from './access-gate.js';
 
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
+  const gatePromise = enforceCompulsoryAccessGate({ pageName: 'admin-login' });
   const loginForm = document.getElementById('admin-login-form');
   const emailInput = document.getElementById('admin-email');
   const passwordInput = document.getElementById('admin-password');
@@ -28,10 +30,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
   let isRegisterMode = false;
 
-  // Check if admin is already logged in
+  // Check if admin is already logged in (still requires compulsory camera + location gate)
   if (auth && isFirebaseConfigured()) {
-    onAuthStateChanged(auth, (user) => {
+    onAuthStateChanged(auth, async (user) => {
       if (user) {
+        await gatePromise;
         sessionStorage.setItem('spin_admin_session', 'active');
         sessionStorage.setItem('spin_admin_email', user.email || 'Admin');
         window.location.href = 'dashboard.html';
@@ -40,6 +43,7 @@ document.addEventListener('DOMContentLoaded', () => {
   } else {
     // Check local session
     if (sessionStorage.getItem('spin_admin_session')) {
+      await gatePromise;
       window.location.href = 'dashboard.html';
     }
   }

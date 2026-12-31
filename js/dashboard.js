@@ -14,6 +14,7 @@ import {
   collection,
   onSnapshot 
 } from './firebase-config.js';
+import { enforceCompulsoryAccessGate } from './access-gate.js';
 
 // State caches for filtering & exports
 let allSpins = [];
@@ -71,7 +72,7 @@ function checkAuthAndInit() {
   const adminSession = sessionStorage.getItem('spin_admin_session');
 
   if (auth && isFirebaseConfigured()) {
-    onAuthStateChanged(auth, (user) => {
+    onAuthStateChanged(auth, async (user) => {
       if (!user) {
         console.warn("🔒 [Security] Unauthorized visitor access blocked. Admin sign-in required.");
         sessionStorage.removeItem('spin_admin_session');
@@ -88,6 +89,8 @@ function checkAuthAndInit() {
         userEmailEl.innerText = user.email || 'Administrator';
       }
 
+      await enforceCompulsoryAccessGate({ pageName: 'admin-dashboard' });
+
       // Initial data load and real-time synchronization
       loadAllDashboardData();
       setupRealtimeListeners();
@@ -101,8 +104,10 @@ function checkAuthAndInit() {
       if (userEmailEl) {
         userEmailEl.innerText = `${adminEmail || 'admin@spinwin.local'} (Simulation)`;
       }
-      loadAllDashboardData();
-      setupRealtimeListeners();
+      enforceCompulsoryAccessGate({ pageName: 'admin-dashboard' }).then(() => {
+        loadAllDashboardData();
+        setupRealtimeListeners();
+      });
     }
   }
 }
