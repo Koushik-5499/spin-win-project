@@ -89,12 +89,14 @@ function createTestPgPool() {
   let ended = false;
   function translateSql(rawSql, params) {
     let sql = rawSql.trim();
-    if (/ALTER TABLE users ADD COLUMN IF NOT EXISTS password_type/i.test(sql)) {
-      const cols = db.prepare("PRAGMA table_info(users)").all();
-      if (cols.some((c) => c.name === "password_type")) {
+    const alterMatch = sql.match(/^ALTER TABLE\s+([a-zA-Z0-9_]+)\s+ADD COLUMN IF NOT EXISTS\s+([a-zA-Z0-9_]+)\s+([^;]+);?$/i);
+    if (alterMatch) {
+      const [, tbl, col, rest] = alterMatch;
+      const cols = db.prepare(`PRAGMA table_info(${tbl})`).all();
+      if (cols.some((c) => c.name === col)) {
         return { noop: true };
       }
-      sql = "ALTER TABLE users ADD COLUMN password_type TEXT DEFAULT 'rotation'";
+      sql = `ALTER TABLE ${tbl} ADD COLUMN ${col} ${rest}`;
     }
     sql = sql.replace(/COUNT\(\*\)::int/gi, "CAST(COUNT(*) AS INTEGER)");
     sql = sql.replace(/ILIKE/gi, "LIKE");
@@ -783,4 +785,147 @@ test("Spin & Win login page has zero Google login or registration UI/code and pr
   assert.match(loginHtml, /id="admin-password"/);
   assert.match(loginHtml, /id="login-submit-btn"/);
   assert.match(loginJs, /signInWithEmailAndPassword/);
+});
+
+test("Spin & Win dashboard renders safe raster DataURLs and Storage URLs while rejecting unsafe SVG data URLs", () => {
+  const dashJs = fs.readFileSync(path.join(ROOT_DIR, "apps/spin-win/js/dashboard.js"), "utf8");
+  const fbJs = fs.readFileSync(path.join(ROOT_DIR, "apps/spin-win/js/firebase-config.js"), "utf8");
+  const uploadsJs = fs.readFileSync(path.join(ROOT_DIR, "apps/spin-win/js/uploads.js"), "utf8");
+
+  assert.match(dashJs, /isSafeRasterDataUrl/);
+  assert.match(dashJs, /openImageLightboxByIndex/);
+  assert.match(fbJs, /isSafeRasterDataUrl/);
+  assert.match(uploadsJs, /compressDataUrlForFirestore/);
+});
+
+test("C29 camera gate locks pre-login inputs, captures search/view selfies for both roles, and restricts audit viewer to Admin", async () => {
+  const loginHtml = fs.readFileSync(path.join(ROOT_DIR, "apps/student-database/frontend/login.html"), "utf8");
+  const indexHtml = fs.readFileSync(path.join(ROOT_DIR, "apps/student-database/frontend/index.html"), "utf8");
+  const scriptJs = fs.readFileSync(path.join(ROOT_DIR, "apps/student-database/frontend/script.js"), "utf8");
+  const securityHtml = fs.readFileSync(path.join(ROOT_DIR, "apps/student-database/frontend/security.html"), "utf8");
+
+  // Pre-login fields start disabled until live camera + face check passes
+  assert.match(loginHtml, /id="loginCamVideo"/);
+  assert.match(loginHtml, /<input type="text" id="username"[^>]*disabled/);
+  assert.match(loginHtml, /<input type="password" id="password"[^>]*disabled/);
+
+  // Directory has blocking gate + side live camera & selfie preview box next to search
+  assert.match(indexHtml, /id="c29DirCamOverlay"/);
+  assert.match(indexHtml, /id="c29CameraSideCard"/);
+  assert.match(indexHtml, /id="dirSideVideo"/);
+  assert.match(indexHtml, /id="dirLastSelfieImg"/);
+  assert.doesNotMatch(scriptJs, /if \(userRole !== 'user'\) return;/);
+
+  // Admin security console renders side-by-side selfie thumbnails & lightbox
+  assert.match(securityHtml, /audit-selfie-thumb/);
+  assert.match(securityHtml, /openSelfiePreviewModal/);
+
+  // Backend integration: login & activity selfies stored for both user & admin, visible ONLY to admin
+  const pool = createTestPgPool();
+  await require("../apps/student-database/backend/server").ensureSchema(pool);
+  const now = Date.now();
+  await pool.query(
+    `INSERT INTO users (username, password_hash, role, password_created_at, password_expires_at, password_version, created_at, updated_at, is_active, session_version, password_type)
+     VALUES ($1, $2, 'admin', $3, NULL, 1, $3, $3, 1, 1, 'permanent')`,
+    ["admin_u", bcrypt.hashSync("AdminPass1!", 4), now]
+  );
+  await pool.query(
+    `INSERT INTO users (username, password_hash, role, password_created_at, password_expires_at, password_version, created_at, updated_at, is_active, session_version, password_type)
+     VALUES ($1, $2, 'user', $3, NULL, 1, $3, $3, 1, 1, 'permanent')`,
+    ["student_user", bcrypt.hashSync("UserPass1!", 4), now]
+  );
+  await pool.query(
+    `INSERT INTO students (name, class, roll_no, reg_no, phone, dob) VALUES ($1, $2, $3, $4, $5, $6)`,
+    ["KOUSIK R", "CSE-A", "1", "25105099", "9999999999", "10-Oct-2006"]
+  );
+
+  const gw = await createGateway({
+    mode: "student",
+    env: {
+      APP_MODE: "student",
+      DATABASE_URL: "postgresql://test:test@localhost:5432/testdb",
+      SESSION_SECRET: "test-session-secret",
+      PASSWORD_ENCRYPTION_KEY: "test-encryption-key"
+    },
+    pool,
+    sessionStore: new session.MemoryStore(),
+    rotationIntervalMs: 600000
+  });
+  const srv = http.createServer(gw.app);
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${srv.address().port}`;
+  const validSelfie = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==";
+
+  try {
+    // Reject unsafe SVG payload on login/activity
+    const badSvg = await httpRequest(baseUrl, "/api/login", {
+      method: "POST",
+      body: { username: "student_user", password: "UserPass1!", selfie_image: "data:image/svg+xml;base64,PHN2Zz4=" }
+    });
+    assert.equal(badSvg.status, 400);
+
+    // Normal user login with selfie + Firebase upload ID
+    const uLogin = await httpRequest(baseUrl, "/api/login", {
+      method: "POST",
+      body: { username: "student_user", password: "UserPass1!", selfie_image: validSelfie, firebase_upload_id: "fb-doc-login-1" }
+    });
+    assert.equal(uLogin.status, 200);
+    const uCookie = uLogin.setCookie.split(";")[0];
+
+    // Normal user searches "kousik" -> logged with selfie + readable message
+    const uSearch = await httpRequest(baseUrl, "/api/activity/log", {
+      method: "POST",
+      cookie: uCookie,
+      body: {
+        action_type: "SEARCH",
+        search_field: "name",
+        search_value: "kousik",
+        selfie_image: validSelfie,
+        firebase_upload_id: "fb-doc-search-1"
+      }
+    });
+    assert.equal(uSearch.status, 200);
+
+    // Normal user CANNOT read admin audit/activity endpoints
+    assert.equal((await httpRequest(baseUrl, "/api/admin/user-activity", { cookie: uCookie })).status, 403);
+    assert.equal((await httpRequest(baseUrl, "/api/security/audit-logs", { cookie: uCookie })).status, 403);
+    assert.equal((await httpRequest(baseUrl, "/security.html", { cookie: uCookie })).status, 302);
+
+    // Admin logs in & also searches with selfie
+    const aLogin = await httpRequest(baseUrl, "/api/login", {
+      method: "POST",
+      body: { username: "admin_u", password: "AdminPass1!", selfie_image: validSelfie }
+    });
+    assert.equal(aLogin.status, 200);
+    const aCookie = aLogin.setCookie.split(";")[0];
+
+    const aView = await httpRequest(baseUrl, "/api/activity/log", {
+      method: "POST",
+      cookie: aCookie,
+      body: {
+        action_type: "VIEW_STUDENT_DETAILS",
+        student_id: 1,
+        selfie_image: validSelfie,
+        firebase_upload_id: "fb-doc-admin-view-1"
+      }
+    });
+    assert.equal(aView.status, 200);
+
+    // Admin sees both student_user's search and selfies in User Activity + Security Audit
+    const actRes = await httpRequest(baseUrl, "/api/admin/user-activity", { cookie: aCookie });
+    assert.equal(actRes.status, 200);
+    const searchEntry = actRes.json.find((r) => r.username === "student_user" && r.action_type === "SEARCH");
+    assert.ok(searchEntry);
+    assert.equal(searchEntry.search_value, "kousik");
+    assert.equal(searchEntry.selfie_image, validSelfie);
+    assert.equal(searchEntry.firebase_upload_id, "fb-doc-search-1");
+    assert.ok(actRes.json.some((r) => r.username === "admin_u" && r.action_type === "VIEW_STUDENT_DETAILS" && r.selfie_image === validSelfie));
+
+    const auditRes = await httpRequest(baseUrl, "/api/security/audit-logs", { cookie: aCookie });
+    assert.equal(auditRes.status, 200);
+    assert.ok(auditRes.json.some((l) => l.username === "student_user" && l.event_type === "login_success" && l.selfie_image === validSelfie));
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+    await gw.close();
+  }
 });

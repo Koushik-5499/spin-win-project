@@ -20,15 +20,128 @@ let currentFilter = "name";
 let currentView = "search";
 let openedFromBirthday = false;
 let userRole = "user";
+let currentUsername = "";
 let isEditMode = false;
 let isAddingNew = false;
+let dirCamController = null;
+let directoryUnlockedByCam = false;
+let initialDataLoaded = false;
 
-function logActivity(payload) {
-  if (userRole !== 'user') return;
+const dirSideVideo = document.getElementById("dirSideVideo");
+const dirGateVideo = document.getElementById("dirGateVideo");
+const dirCamBadge = document.getElementById("dirCamBadge");
+const dirLastSelfieImg = document.getElementById("dirLastSelfieImg");
+const dirLastSelfieLabel = document.getElementById("dirLastSelfieLabel");
+const dirCamOverlay = document.getElementById("c29DirCamOverlay");
+const dirGateWarning = document.getElementById("dirGateWarning");
+const dirGateRetryBtn = document.getElementById("dirGateRetryBtn");
+
+function lockDirectoryForCamera(message, badgeText) {
+  directoryUnlockedByCam = false;
+  if (dirCamBadge) {
+    dirCamBadge.textContent = badgeText || "Camera Stopped";
+    dirCamBadge.className = "cam-side-badge error";
+  }
+  if (dirGateWarning) {
+    dirGateWarning.textContent = message || "Camera stopped or black screen detected. Show your face clearly to continue.";
+    dirGateWarning.style.display = "block";
+  }
+  if (dirGateRetryBtn) dirGateRetryBtn.style.display = "block";
+  if (dirCamOverlay) dirCamOverlay.classList.remove("hidden");
+  tableCard.classList.add("hidden");
+  birthdaySection.classList.add("hidden");
+  detailsPanel.classList.add("hidden");
+}
+
+function unlockDirectoryForCamera() {
+  directoryUnlockedByCam = true;
+  if (dirCamOverlay) dirCamOverlay.classList.add("hidden");
+  if (dirGateWarning) {
+    dirGateWarning.textContent = "";
+    dirGateWarning.style.display = "none";
+  }
+  if (dirGateRetryBtn) dirGateRetryBtn.style.display = "none";
+  if (currentView === "birthday") {
+    birthdaySection.classList.remove("hidden");
+    tableCard.classList.add("hidden");
+  } else {
+    tableCard.classList.remove("hidden");
+    birthdaySection.classList.add("hidden");
+  }
+}
+
+function syncGateVideoPreview() {
+  if (dirGateVideo && dirSideVideo && dirSideVideo.srcObject && dirGateVideo.srcObject !== dirSideVideo.srcObject) {
+    dirGateVideo.srcObject = dirSideVideo.srcObject;
+    dirGateVideo.play().catch(() => {});
+  }
+}
+
+function buildActivitySummary(payload) {
+  const actor = currentUsername || "unknown";
+  if (payload.action_type === "SEARCH") {
+    return `${actor} logged in & searched ${payload.search_field}: "${payload.search_value || ""}"`;
+  }
+  if (payload.action_type === "FILTER") {
+    return `${actor} filtered ${payload.search_field}: "${payload.search_value || ""}"`;
+  }
+  if (payload.student_meta?.name) {
+    return `${actor} clicked ${payload.student_meta.name} (${payload.student_meta.reg_no || payload.student_id || ""})`;
+  }
+  return `${actor} ${payload.action_type}`;
+}
+
+async function logActivity(payload) {
+  if (!dirCamController || !directoryUnlockedByCam) return;
+
+  const snap = payload.reuseSelfieSnap || dirCamController.captureNow();
+  if (!snap || !snap.ok) {
+    lockDirectoryForCamera(snap?.reason || "⛔ Camera verification required before searching or viewing students.", "Stopped");
+    return;
+  }
+
+  const summary = buildActivitySummary(payload);
+  if (dirLastSelfieImg && dirLastSelfieLabel) {
+    dirLastSelfieImg.src = snap.compactSelfie;
+    dirLastSelfieImg.style.display = "block";
+    dirLastSelfieLabel.textContent = payload.search_value
+      ? `Search: ${payload.search_value}`
+      : (payload.student_meta?.name ? `Viewed: ${payload.student_meta.name}` : payload.action_type);
+  }
+
+  let firebaseUploadId = null;
+  if (window.C29Camera) {
+    try {
+      const fbRes = await Promise.race([
+        window.C29Camera.saveC29SelfieToFirebase({
+          dataUrl: snap.firebaseSelfie,
+          username: currentUsername,
+          role: userRole,
+          actionType: payload.action_type,
+          searchField: payload.search_field,
+          searchValue: payload.search_value,
+          studentName: payload.student_meta?.name,
+          studentRegNo: payload.student_meta?.reg_no,
+          studentClass: payload.student_meta?.class,
+          activitySummary: summary
+        }),
+        new Promise((resolve) => setTimeout(() => resolve(null), 3500))
+      ]);
+      firebaseUploadId = fbRes?.id || null;
+    } catch {}
+  }
+
   fetch('/api/activity/log', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
+    body: JSON.stringify({
+      action_type: payload.action_type,
+      search_field: payload.search_field,
+      search_value: payload.search_value,
+      student_id: payload.student_id,
+      selfie_image: snap.compactSelfie,
+      firebase_upload_id: firebaseUploadId
+    })
   }).catch(() => {});
 }
 
@@ -77,10 +190,6 @@ function renderStudents(students) {
 
   document.querySelectorAll(".student-name").forEach((button) => {
     button.addEventListener("click", () => {
-      logActivity({
-        action_type: 'VIEW_STUDENT',
-        student_id: button.dataset.id
-      });
       loadStudent(button.dataset.id);
     });
   });
@@ -269,10 +378,15 @@ async function loadStudent(id, options = {}) {
   const student = await response.json();
   openedFromBirthday = Boolean(options.fromBirthday);
   backToBirthdayBtn.classList.toggle("hidden", !openedFromBirthday);
-  
+
   logActivity({
     action_type: 'VIEW_STUDENT_DETAILS',
-    student_id: student.id
+    student_id: student.id,
+    student_meta: {
+      name: student.name,
+      reg_no: student.reg_no,
+      class: student.class
+    }
   });
   
   document.getElementById("detailId").value = student.id;
@@ -341,10 +455,6 @@ function renderBirthdays(birthdays) {
 
   birthdayList.querySelectorAll(".birthday-entry").forEach((card) => {
     card.addEventListener("click", () => {
-      logActivity({
-        action_type: "VIEW_STUDENT",
-        student_id: card.dataset.id
-      });
       loadStudent(card.dataset.id, { fromBirthday: true });
     });
   });
@@ -438,7 +548,7 @@ let lastLoggedSearch = "";
 
 searchInput.addEventListener("input", () => {
   clearTimeout(searchTimer);
-  searchTimer = setTimeout(searchStudents, 300); // Increased debounce to 300ms
+  searchTimer = setTimeout(searchStudents, 300);
 
   clearTimeout(logTimer);
   logTimer = setTimeout(() => {
@@ -447,7 +557,7 @@ searchInput.addEventListener("input", () => {
       lastLoggedSearch = value;
       logActivity({ action_type: 'SEARCH', search_field: currentFilter, search_value: value });
     }
-  }, 1000);
+  }, 700);
 });
 
 classFilter.addEventListener("change", () => {
@@ -484,6 +594,63 @@ document.getElementById("logoutBtn").addEventListener("click", async () => {
   window.location.href = "/login.html";
 });
 
+async function startDirectoryCameraEnforcement() {
+  if (!window.C29Camera || !dirSideVideo) return;
+
+  dirCamController = window.C29Camera.createLiveCameraController({
+    videoEl: dirSideVideo,
+    requireContinuousFace: true,
+    onStatusChange: (text, state) => {
+      if (dirCamBadge) {
+        dirCamBadge.textContent = text;
+        dirCamBadge.className = `cam-side-badge ${state}`;
+      }
+      syncGateVideoPreview();
+    },
+    onBlackScreenStop: (reason, badgeText) => {
+      lockDirectoryForCamera(reason, badgeText);
+    },
+    onNoFacePause: (reason) => {
+      lockDirectoryForCamera(reason, "Face Hidden");
+    },
+    onFaceVerified: async ({ firebaseSelfie, compactSelfie }) => {
+      unlockDirectoryForCamera();
+      if (dirLastSelfieImg && dirLastSelfieLabel) {
+        dirLastSelfieImg.src = compactSelfie;
+        dirLastSelfieImg.style.display = "block";
+        if (dirLastSelfieLabel.textContent === "Awaiting capture") {
+          dirLastSelfieLabel.textContent = "Face Verified";
+        }
+      }
+      if (!initialDataLoaded) {
+        initialDataLoaded = true;
+        await Promise.all([loadSummary(), loadClasses()]);
+        const urlParams = new URLSearchParams(window.location.search);
+        if (urlParams.get("view") === "birthday") {
+          filterTabs.forEach((t) => t.classList.toggle("active", t.dataset.filter === "birthday"));
+          showBirthdayView();
+        } else {
+          await searchStudents();
+        }
+      }
+    }
+  });
+
+  if (dirGateRetryBtn) {
+    dirGateRetryBtn.addEventListener("click", () => {
+      if (dirGateWarning) dirGateWarning.style.display = "none";
+      dirGateRetryBtn.style.display = "none";
+      dirCamController?.start();
+    });
+  }
+
+  dirCamController.start();
+}
+
+window.addEventListener("beforeunload", () => {
+  dirCamController?.stop();
+});
+
 async function init() {
   results.innerHTML = `<div class="loading">Loading students...</div>`;
   const authRes = await fetch("/api/auth/me");
@@ -495,7 +662,7 @@ async function init() {
     window.location.href = "/login.html";
     return;
   }
-  
+
   setInterval(async () => {
     try {
       const res = await fetch("/api/auth/heartbeat", { method: "POST" });
@@ -508,9 +675,10 @@ async function init() {
       }
     } catch(e) {}
   }, 30000);
-  
+
   userRole = authData.role || "user";
-  
+  currentUsername = authData.username || "";
+
   const roleBadge = document.getElementById("roleIndicator");
   roleBadge.textContent = userRole.toUpperCase();
   if (userRole === "admin") {
@@ -520,14 +688,11 @@ async function init() {
   }
 
   initBackToSpinAdmin();
-  
-  await Promise.all([loadSummary(), loadClasses()]);
-  const urlParams = new URLSearchParams(window.location.search);
-  if (urlParams.get("view") === "birthday") {
-    filterTabs.forEach((t) => t.classList.toggle("active", t.dataset.filter === "birthday"));
-    showBirthdayView();
+
+  if (window.C29Camera) {
+    startDirectoryCameraEnforcement();
   } else {
-    await searchStudents();
+    window.addEventListener("c29_camera_ready", startDirectoryCameraEnforcement, { once: true });
   }
 }
 

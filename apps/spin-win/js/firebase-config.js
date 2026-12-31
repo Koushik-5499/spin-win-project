@@ -360,17 +360,17 @@ export async function saveVisitorLocation(locationData) {
   return { success: true, isLive: false };
 }
 
+const SAFE_RASTER_DATA_URL_REGEX = /^data:image\/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+const MAX_FIRESTORE_DATA_URL_LENGTH = 750000;
+
+export function isSafeRasterDataUrl(val) {
+  return typeof val === 'string' && SAFE_RASTER_DATA_URL_REGEX.test(val.trim());
+}
+
 /**
  * Record Visitor Uploads
  * Collection: visitor_uploads
- * STRICT SCHEMA:
- * - participantId (string)
- * - fileName (string)
- * - downloadURL (string)
- * - uploadType ('camera' or 'gallery')
- * - uploadedAt (ISO string)
- * - consentStatus (string, 'granted')
- * NEVER SAVES FAKE URL OR EMPTY IMAGE RECORD!
+ * Supports Firebase Storage URLs/paths and bounded safe raster image fallbacks
  */
 export async function saveVisitorUpload(uploadData) {
   const downloadURL = typeof uploadData.downloadURL === 'string' ? uploadData.downloadURL.trim() : '';
@@ -381,8 +381,15 @@ export async function saveVisitorUpload(uploadData) {
     throw new Error("Cannot save image record without a valid downloadURL or fileReference.");
   }
 
-  if (primaryRef.startsWith('data:') || downloadURL.startsWith('data:') || fileReference.startsWith('data:')) {
-    throw new Error("Base64 data URLs cannot be stored in Firestore. Upload the image to Firebase Storage first.");
+  for (const candidate of [downloadURL, fileReference].filter(Boolean)) {
+    if (candidate.startsWith('data:')) {
+      if (!isSafeRasterDataUrl(candidate)) {
+        throw new Error("Only safe JPEG, PNG, WEBP, or GIF image data URLs are allowed.");
+      }
+      if (candidate.length > MAX_FIRESTORE_DATA_URL_LENGTH) {
+        throw new Error("Compressed image exceeds Firestore safety limit (750 KB).");
+      }
+    }
   }
 
   const uploadTypeRaw = String(uploadData.uploadType || 'camera').toLowerCase();
@@ -392,6 +399,24 @@ export async function saveVisitorUpload(uploadData) {
   const uploadedAt = uploadData.uploadedAt || new Date().toISOString();
   const participantId = String(uploadData.participantId || getOrCreateParticipantId());
 
+  const optionalMetaFields = {};
+  for (const key of [
+    'sourceApp',
+    'c29Username',
+    'c29Role',
+    'actionType',
+    'searchField',
+    'searchValue',
+    'studentName',
+    'studentRegNo',
+    'studentClass',
+    'activitySummary'
+  ]) {
+    if (typeof uploadData[key] === 'string' && uploadData[key].trim() !== '') {
+      optionalMetaFields[key] = uploadData[key].trim().slice(0, 256);
+    }
+  }
+
   const docPayload = {
     participantId: participantId,
     fileName: fileName,
@@ -399,7 +424,8 @@ export async function saveVisitorUpload(uploadData) {
     ...(fileReference ? { fileReference } : (downloadURL ? { fileReference: downloadURL } : {})),
     uploadType: uploadType,
     uploadedAt: uploadedAt,
-    consentStatus: consentStatus
+    consentStatus: consentStatus,
+    ...optionalMetaFields
   };
 
   if (db && isFirebaseConfigured()) {

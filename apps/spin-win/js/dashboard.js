@@ -745,26 +745,33 @@ function renderLocationsTable() {
 // - Handles broken or deleted images gracefully
 // ============================================================================
 const resolvedStorageUrlCache = new Map();
+let renderedUploadsCache = [];
+const SAFE_RASTER_DATA_URL_REGEX = /^data:image\/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
 
 function isHttpUrl(val) {
-  return typeof val === 'string' && /^https?:\/\//i.test(val);
+  return typeof val === 'string' && /^https?:\/\//i.test(val.trim());
+}
+
+export function isSafeRasterDataUrl(val) {
+  return typeof val === 'string' && SAFE_RASTER_DATA_URL_REGEX.test(val.trim());
 }
 
 export async function resolveUploadImageUrl(rawRef) {
   if (!rawRef || typeof rawRef !== 'string') return '';
-  if (isHttpUrl(rawRef)) return rawRef;
-  if (rawRef.startsWith('data:')) return '';
-  if (resolvedStorageUrlCache.has(rawRef)) {
-    return resolvedStorageUrlCache.get(rawRef);
+  const cleaned = rawRef.trim();
+  if (isHttpUrl(cleaned) || isSafeRasterDataUrl(cleaned)) return cleaned;
+  if (cleaned.startsWith('data:')) return '';
+  if (resolvedStorageUrlCache.has(cleaned)) {
+    return resolvedStorageUrlCache.get(cleaned);
   }
   if (!storage || !isFirebaseConfigured()) return '';
 
   try {
-    const url = await getDownloadURL(ref(storage, rawRef));
-    resolvedStorageUrlCache.set(rawRef, url);
+    const url = await getDownloadURL(ref(storage, cleaned));
+    resolvedStorageUrlCache.set(cleaned, url);
     return url;
   } catch (err) {
-    console.warn(`Failed to resolve Storage image "${rawRef}":`, err.message);
+    console.warn(`Failed to resolve Storage image "${cleaned}":`, err.message);
     return '';
   }
 }
@@ -776,8 +783,12 @@ function renderUploadsGrid() {
   let filtered = allUploads.filter(u => {
     return !activeSearchQuery ||
       (u.participantId && u.participantId.toLowerCase().includes(activeSearchQuery)) ||
-      (u.fileName && u.fileName.toLowerCase().includes(activeSearchQuery));
+      (u.fileName && u.fileName.toLowerCase().includes(activeSearchQuery)) ||
+      (u.c29Username && u.c29Username.toLowerCase().includes(activeSearchQuery)) ||
+      (u.activitySummary && u.activitySummary.toLowerCase().includes(activeSearchQuery));
   });
+
+  renderedUploadsCache = filtered;
 
   if (filtered.length === 0) {
     grid.innerHTML = `<div class="empty-table-state" style="grid-column: 1 / -1;"><div class="empty-state-icon">📷</div>No camera or gallery uploads submitted yet.</div>`;
@@ -787,21 +798,25 @@ function renderUploadsGrid() {
   const pendingResolution = [];
 
   grid.innerHTML = filtered.map((item, idx) => {
-    const rawRef = item.downloadURL || item.fileReference || '';
-    const cachedUrl = isHttpUrl(rawRef) ? rawRef : (resolvedStorageUrlCache.get(rawRef) || '');
+    const rawRef = String(item.downloadURL || item.fileReference || '').trim();
+    const isDirectImage = isHttpUrl(rawRef) || isSafeRasterDataUrl(rawRef);
+    const cachedUrl = isDirectImage ? rawRef : (resolvedStorageUrlCache.get(rawRef) || '');
     const initialSrc = cachedUrl || 'assets/icons/camera.svg';
     const needsResolve = !cachedUrl && rawRef && !rawRef.startsWith('data:');
     if (needsResolve) {
       pendingResolution.push({ idx, rawRef });
     }
 
+    const isC29 = item.sourceApp === 'c29-student-database' || String(item.participantId || '').startsWith('C29-');
     const isCamera = String(item.uploadType || '').toLowerCase().includes('cam') || String(item.uploadType || '').toLowerCase().includes('front') || String(item.uploadType || '').toLowerCase().includes('back');
-    const badgeLabel = isCamera ? '📸 Camera Selfie' : '🖼️ Gallery Image';
-    const badgeColor = isCamera ? '#38bdf8' : '#34d399';
+    const badgeLabel = isC29
+      ? `🎓 C29 ${item.actionType || 'Camera'}`
+      : (isCamera ? '📸 Camera Selfie' : '🖼️ Gallery Image');
+    const badgeColor = isC29 ? '#f59e0b' : (isCamera ? '#38bdf8' : '#34d399');
 
     return `
       <div class="upload-card">
-        <div class="upload-card-thumb-wrap" onclick="window.openImageLightbox('${encodeURI(rawRef)}')">
+        <div class="upload-card-thumb-wrap" onclick="window.openImageLightboxByIndex(${idx})">
           <img id="upload-thumb-${idx}"
                src="${escapeHtml(initialSrc)}" 
                alt="Visitor Upload" 
@@ -809,11 +824,12 @@ function renderUploadsGrid() {
                style="${cachedUrl ? '' : 'padding:28px;'}"
                onerror="this.onerror=null; this.src='assets/icons/camera.svg'; this.style.padding='28px'; this.parentElement.classList.add('img-error');">
           <span class="upload-card-badge" style="color: ${badgeColor}; border: 1px solid ${badgeColor}66;">
-            ${badgeLabel}
+            ${escapeHtml(badgeLabel)}
           </span>
         </div>
         <div class="upload-card-body">
-          <span class="upload-card-id" title="${escapeHtml(item.participantId || '')}">ID: ${escapeHtml(item.participantId || 'N/A')}</span>
+          <span class="upload-card-id" title="${escapeHtml(item.participantId || '')}">${item.c29Username ? `User: ${escapeHtml(item.c29Username)}` : `ID: ${escapeHtml(item.participantId || 'N/A')}`}</span>
+          ${item.activitySummary ? `<span style="font-size:0.78rem; color:#fde68a; line-height:1.3;">${escapeHtml(item.activitySummary)}</span>` : ''}
           <span class="upload-card-date">${formatDateTime(item.uploadedAt)}</span>
           <span style="font-size:0.75rem; color:var(--text-dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(item.fileName || 'image.jpg')}</span>
         </div>
@@ -833,12 +849,30 @@ function renderUploadsGrid() {
   });
 }
 
+window.openImageLightboxByIndex = async function(idx) {
+  const item = renderedUploadsCache[Number(idx)];
+  if (!item) return;
+  const rawRef = String(item.downloadURL || item.fileReference || '').trim();
+  const modal = document.getElementById('image-lightbox-modal');
+  const modalImg = document.getElementById('lightbox-img');
+  if (!modal || !modalImg || !rawRef) return;
+
+  const resolvedUrl = await resolveUploadImageUrl(rawRef);
+  if (!resolvedUrl) return;
+
+  modalImg.src = resolvedUrl;
+  modal.classList.add('active');
+};
+
 window.openImageLightbox = async function(imgRef) {
   const modal = document.getElementById('image-lightbox-modal');
   const modalImg = document.getElementById('lightbox-img');
   if (!modal || !modalImg || !imgRef) return;
 
-  const decodedRef = decodeURI(imgRef);
+  let decodedRef = imgRef;
+  try {
+    decodedRef = decodeURI(imgRef);
+  } catch {}
   const resolvedUrl = await resolveUploadImageUrl(decodedRef);
   if (!resolvedUrl) return;
 

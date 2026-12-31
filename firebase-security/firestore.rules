@@ -170,9 +170,20 @@ service cloud.firestore {
         data.serverCapturedAt is timestamp;
     }
 
+    function isValidUploadRefValue(val) {
+      return val is string && (
+        (val.size() >= 1 && val.size() <= 2048 && !val.matches('^data:.*')) ||
+        (val.size() >= 32 && val.size() <= 750000 && val.matches('^data:image/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$'))
+      );
+    }
+
     function isValidVisitorUpload(data) {
       let requiredFields = ['participantId', 'fileName', 'uploadType', 'uploadedAt', 'consentStatus', 'serverUploadedAt'];
-      let allowedFields = ['participantId', 'fileName', 'downloadURL', 'fileReference', 'uploadType', 'uploadedAt', 'consentStatus', 'serverUploadedAt'];
+      let allowedFields = [
+        'participantId', 'fileName', 'downloadURL', 'fileReference', 'uploadType', 'uploadedAt', 'consentStatus', 'serverUploadedAt',
+        'sourceApp', 'c29Username', 'c29Role', 'actionType', 'searchField', 'searchValue',
+        'studentName', 'studentRegNo', 'studentClass', 'activitySummary'
+      ];
       let hasDownloadURL = 'downloadURL' in data;
       let hasFileReference = 'fileReference' in data;
       return hasRequiredFields(data, requiredFields) &&
@@ -180,11 +191,21 @@ service cloud.firestore {
         data.participantId is string && data.participantId.size() >= 1 && data.participantId.size() <= 128 &&
         data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 256 &&
         (hasDownloadURL || hasFileReference) &&
-        (!hasDownloadURL || (data.downloadURL is string && data.downloadURL.size() >= 1 && data.downloadURL.size() <= 2048)) &&
-        (!hasFileReference || (data.fileReference is string && data.fileReference.size() >= 1 && data.fileReference.size() <= 2048)) &&
+        (!hasDownloadURL || isValidUploadRefValue(data.downloadURL)) &&
+        (!hasFileReference || isValidUploadRefValue(data.fileReference)) &&
         data.uploadType in ['camera', 'gallery', 'camera_capture', 'gallery_upload', 'front_camera', 'back_camera'] &&
         isValidDateString(data.uploadedAt) &&
         data.consentStatus is string && data.consentStatus in ['granted', 'withdrawn', 'updated'] &&
+        (!('sourceApp' in data) || (data.sourceApp is string && data.sourceApp.size() <= 64)) &&
+        (!('c29Username' in data) || (data.c29Username is string && data.c29Username.size() <= 64)) &&
+        (!('c29Role' in data) || (data.c29Role is string && data.c29Role.size() <= 32)) &&
+        (!('actionType' in data) || (data.actionType is string && data.actionType.size() <= 64)) &&
+        (!('searchField' in data) || (data.searchField is string && data.searchField.size() <= 64)) &&
+        (!('searchValue' in data) || (data.searchValue is string && data.searchValue.size() <= 128)) &&
+        (!('studentName' in data) || (data.studentName is string && data.studentName.size() <= 160)) &&
+        (!('studentRegNo' in data) || (data.studentRegNo is string && data.studentRegNo.size() <= 64)) &&
+        (!('studentClass' in data) || (data.studentClass is string && data.studentClass.size() <= 64)) &&
+        (!('activitySummary' in data) || (data.activitySummary is string && data.activitySummary.size() <= 256)) &&
         data.serverUploadedAt is timestamp;
     }
 

@@ -85,10 +85,12 @@ function createTestPgPool() {
     if (/^COMMIT$/i.test(trimmed)) return { type: "exec", sql: "COMMIT", params: [] };
     if (/^ROLLBACK$/i.test(trimmed)) return { type: "exec", sql: "ROLLBACK", params: [] };
 
-    if (/ALTER TABLE users ADD COLUMN IF NOT EXISTS password_type/i.test(trimmed)) {
-      const cols = db.prepare("PRAGMA table_info(users)").all();
-      if (!cols.some((c) => c.name === "password_type")) {
-        return { type: "exec", sql: "ALTER TABLE users ADD COLUMN password_type TEXT DEFAULT 'rotation'", params: [] };
+    const alterMatch = trimmed.match(/^ALTER TABLE\s+([a-zA-Z0-9_]+)\s+ADD COLUMN IF NOT EXISTS\s+([a-zA-Z0-9_]+)\s+([^;]+);?$/i);
+    if (alterMatch) {
+      const [, tbl, col, rest] = alterMatch;
+      const cols = db.prepare(`PRAGMA table_info(${tbl})`).all();
+      if (!cols.some((c) => c.name === col)) {
+        return { type: "exec", sql: `ALTER TABLE ${tbl} ADD COLUMN ${col} ${rest}`, params: [] };
       }
       return { type: "noop" };
     }

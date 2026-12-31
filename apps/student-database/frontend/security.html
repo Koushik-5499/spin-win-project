@@ -157,6 +157,51 @@
       padding: 10px 0;
       font-size: 13px;
     }
+    .audit-selfie-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+    }
+    .audit-selfie-info {
+      flex: 1;
+      min-width: 0;
+    }
+    .audit-selfie-side {
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+    }
+    .audit-selfie-thumb {
+      width: 78px;
+      height: 58px;
+      object-fit: cover;
+      border-radius: 10px;
+      border: 1.5px solid #3347a7;
+      cursor: pointer;
+      background: #0f172a;
+      transition: transform 0.15s ease;
+    }
+    .audit-selfie-thumb:hover {
+      transform: scale(1.06);
+    }
+    .audit-selfie-caption {
+      font-size: 10px;
+      color: #475467;
+      font-weight: 700;
+    }
+    .fb-sync-pill {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 6px;
+      font-size: 10px;
+      font-weight: 700;
+      background: #fef3c7;
+      color: #92400e;
+      margin-left: 6px;
+    }
     .badge {
       display: inline-block;
       padding: 2px 8px;
@@ -669,9 +714,8 @@
       const userFilter = document.getElementById("uaUserFilter");
       if (userFilter) {
         const currentVal = userFilter.value;
-        const normalUsers = users.filter(u => u.role === "user");
         userFilter.innerHTML = '<option value="">All Users ▼</option>' +
-          normalUsers.map(u => `<option value="${escapeHtml(u.username)}">${escapeHtml(u.username)}</option>`).join("");
+          users.map(u => `<option value="${escapeHtml(u.username)}">${escapeHtml(u.username)} (${escapeHtml(u.role.toUpperCase())})</option>`).join("");
         userFilter.value = currentVal;
       }
 
@@ -722,22 +766,66 @@
       }).join("");
     }
 
+    let auditLogsSelfieCache = [];
+    let userActivitySelfieCache = [];
+
+    function isSafeAuditSelfieSrc(val) {
+      if (typeof val !== "string") return false;
+      const trimmed = val.trim();
+      return /^data:image\/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed) || /^https?:\/\//i.test(trimmed);
+    }
+
+    window.openSelfiePreviewModal = function(sourceType, idx) {
+      const list = sourceType === "audit" ? auditLogsSelfieCache : userActivitySelfieCache;
+      const entry = list[Number(idx)];
+      if (!entry || !isSafeAuditSelfieSrc(entry.selfie_image)) return;
+      const modal = document.getElementById("selfiePreviewModal");
+      const img = document.getElementById("selfiePreviewImg");
+      const title = document.getElementById("selfiePreviewCaption");
+      if (!modal || !img) return;
+      img.src = entry.selfie_image.trim();
+      if (title) {
+        title.textContent = `${entry.username || "User"} • ${entry.action_type || entry.event_type || ""} • ${new Date(entry.created_at).toLocaleString()}`;
+      }
+      modal.classList.remove("hidden");
+    };
+
+    window.closeSelfiePreviewModal = function() {
+      const modal = document.getElementById("selfiePreviewModal");
+      if (modal) modal.classList.add("hidden");
+    };
+
     async function loadAuditLogs() {
       const res = await fetch("/api/security/audit-logs");
       if (!res.ok) return;
       const logs = await res.json();
+      auditLogsSelfieCache = logs;
       const container = document.getElementById("auditLogs");
       if (!logs.length) {
         container.innerHTML = "No recent events.";
         return;
       }
-      container.innerHTML = logs.map(l => `
-        <div class="audit-entry">
-          <strong>${escapeHtml(new Date(l.created_at).toLocaleString())}</strong> -
-          <span style="color: #3347a7">${escapeHtml(l.event_type)}</span>
-          (User: ${escapeHtml(l.username)}) - ${escapeHtml(l.details)}
-        </div>
-      `).join("");
+      container.innerHTML = logs.map((l, idx) => {
+        const hasSelfie = isSafeAuditSelfieSrc(l.selfie_image);
+        return `
+          <div class="audit-entry">
+            <div class="audit-selfie-row">
+              <div class="audit-selfie-info">
+                <strong>${escapeHtml(new Date(l.created_at).toLocaleString())}</strong> -
+                <span style="color: #3347a7">${escapeHtml(l.event_type)}</span>
+                (User: ${escapeHtml(l.username)}) - ${escapeHtml(l.details)}
+                ${l.firebase_upload_id ? '<span class="fb-sync-pill">Firebase Saved</span>' : ''}
+              </div>
+              ${hasSelfie ? `
+                <div class="audit-selfie-side">
+                  <img class="audit-selfie-thumb" src="${escapeHtml(l.selfie_image.trim())}" alt="User Login Selfie" onclick="window.openSelfiePreviewModal('audit', ${idx})" title="Click to enlarge">
+                  <span class="audit-selfie-caption">📸 Face Capture</span>
+                </div>
+              ` : ""}
+            </div>
+          </div>
+        `;
+      }).join("");
     }
 
     async function loadUserActivity() {
@@ -758,6 +846,7 @@
       const res = await fetch(`/api/admin/user-activity?${params.toString()}`);
       if (!res.ok) return;
       const activities = await res.json();
+      userActivitySelfieCache = activities;
 
       const container = document.getElementById("userActivityLogs");
       if (!activities.length) {
@@ -765,28 +854,48 @@
         return;
       }
 
-      container.innerHTML = activities.map(a => {
-        let detailsHtml = "";
+      container.innerHTML = activities.map((a, idx) => {
+        const actor = escapeHtml(a.username || "System");
+        let summaryHtml = "";
         if (a.action_type === "SEARCH") {
-          detailsHtml = `Field: ${escapeHtml(a.search_field)}<br>Value: ${escapeHtml(a.search_value)}`;
+          summaryHtml = `<strong>${actor}</strong> logged in and searched <strong>${escapeHtml(a.search_field)}</strong>: <strong>"${escapeHtml(a.search_value)}"</strong>`;
         } else if (a.action_type === "FILTER") {
-          detailsHtml = `Filter: ${escapeHtml(a.search_field)}<br>Value: ${escapeHtml(a.search_value)}`;
+          summaryHtml = `<strong>${actor}</strong> filtered <strong>${escapeHtml(a.search_field)}</strong>: <strong>"${escapeHtml(a.search_value)}"</strong>`;
         } else if (a.action_type === "VIEW_STUDENT" || a.action_type === "VIEW_STUDENT_DETAILS") {
-          detailsHtml = `${escapeHtml(a.student_name)}<br>Reg: ${escapeHtml(a.registration_number)}${a.class_name ? "<br>" + escapeHtml(a.class_name) : ""}`;
+          summaryHtml = `<strong>${actor}</strong> searched &amp; opened student details: <strong>${escapeHtml(a.student_name)}</strong><br>Reg: ${escapeHtml(a.registration_number)}${a.class_name ? " • " + escapeHtml(a.class_name) : ""}`;
+        } else if (a.action_type === "LOGIN") {
+          summaryHtml = `<strong>${actor}</strong> logged in to C29 Student Database`;
         } else if (a.details) {
-          detailsHtml = escapeHtml(a.details);
+          summaryHtml = escapeHtml(a.details);
         }
 
+        const roleLabel = String(a.user_role || "user").toUpperCase();
         const isOnline = onlineUsersData.some(u => u.username === a.username) ? "● Online" : "○ Offline";
         const isOnlineColor = isOnline.includes("Online") ? "green" : "gray";
+        const hasSelfie = isSafeAuditSelfieSrc(a.selfie_image);
 
         return `<div class="activity-entry">
-          <div style="font-weight:bold;">
-            ${escapeHtml(a.username || "System")} <span style="font-weight:normal;font-size:11px;color:${isOnlineColor};margin-left:5px;">${isOnline}</span>
+          <div class="audit-selfie-row">
+            <div class="audit-selfie-info">
+              <div style="font-weight:bold;">
+                ${actor}
+                <span class="badge ${roleLabel === "ADMIN" ? "badge-admin" : "badge-user"}" style="margin-left:4px;">${roleLabel}</span>
+                <span style="font-weight:normal;font-size:11px;color:${isOnlineColor};margin-left:5px;">${isOnline}</span>
+              </div>
+              <div style="margin: 4px 0;">
+                <span class="badge badge-${escapeHtml(a.action_type)}">${escapeHtml(a.action_type)}</span>
+                ${a.firebase_upload_id ? '<span class="fb-sync-pill">Firebase Saved</span>' : ''}
+              </div>
+              ${summaryHtml ? `<div style="color:#344054;margin-bottom:4px;line-height:1.4;">${summaryHtml}</div>` : ""}
+              <div style="color:#888;font-size:11px;">${escapeHtml(new Date(a.created_at).toLocaleString())}</div>
+            </div>
+            ${hasSelfie ? `
+              <div class="audit-selfie-side">
+                <img class="audit-selfie-thumb" src="${escapeHtml(a.selfie_image.trim())}" alt="Search Selfie" onclick="window.openSelfiePreviewModal('activity', ${idx})" title="Click to enlarge camera selfie">
+                <span class="audit-selfie-caption">📸 Camera Selfie</span>
+              </div>
+            ` : ""}
           </div>
-          <div style="margin: 4px 0;"><span class="badge badge-${escapeHtml(a.action_type)}">${escapeHtml(a.action_type)}</span></div>
-          ${detailsHtml ? `<div style="color:#555;margin-bottom:4px;">${detailsHtml}</div>` : ""}
-          <div style="color:#888;font-size:11px;">${escapeHtml(new Date(a.created_at).toLocaleString())}</div>
         </div>`;
       }).join("");
     }
@@ -1125,6 +1234,7 @@
         closeCreateUserModal();
         closeResetModal();
         closeDeleteModal();
+        closeSelfiePreviewModal();
       }
     });
 
@@ -1178,5 +1288,16 @@
       } catch {}
     })();
   </script>
+
+  <div id="selfiePreviewModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" onclick="if (event.target === this) window.closeSelfiePreviewModal();">
+    <div class="modal-box" style="max-width: 520px; text-align: center;">
+      <div class="modal-header">
+        <h3 style="margin:0;">Captured Camera Selfie</h3>
+        <button type="button" class="modal-close" onclick="window.closeSelfiePreviewModal()" aria-label="Close">&times;</button>
+      </div>
+      <img id="selfiePreviewImg" alt="Captured Camera Selfie Preview" style="width:100%; max-height:65vh; object-fit:contain; border-radius:12px; background:#0f172a;">
+      <p id="selfiePreviewCaption" style="font-size:13px; color:#475467; margin: 12px 0 0;"></p>
+    </div>
+  </div>
 </body>
 </html>

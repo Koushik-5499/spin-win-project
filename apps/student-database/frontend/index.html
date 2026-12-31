@@ -48,6 +48,145 @@
       color: #027a48;
       border-color: #d1fadf;
     }
+    .search-and-cam-layout {
+      display: flex;
+      gap: 18px;
+      align-items: stretch;
+      flex-wrap: wrap;
+    }
+    .search-controls-col {
+      flex: 1 1 540px;
+      min-width: 260px;
+    }
+    .cam-side-card {
+      flex: 0 0 280px;
+      max-width: 100%;
+      background: #f8faff;
+      border: 1px solid #d8deea;
+      border-radius: 16px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .cam-side-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      font-weight: 700;
+      color: #344054;
+    }
+    .cam-side-badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .cam-side-badge.checking { background: #fef3c7; color: #92400e; }
+    .cam-side-badge.granted { background: #d1fae5; color: #065f46; }
+    .cam-side-badge.error { background: #fee2e2; color: #991b1b; }
+    .cam-side-visuals {
+      display: flex;
+      gap: 8px;
+      align-items: stretch;
+    }
+    .cam-side-video-box {
+      flex: 1;
+      aspect-ratio: 4 / 3;
+      background: #0f172a;
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1px solid #cbd5e1;
+      position: relative;
+    }
+    .cam-side-video-box video {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1);
+    }
+    .cam-side-selfie-box {
+      flex: 0 0 92px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: #ffffff;
+      border: 1px solid #d8deea;
+      border-radius: 10px;
+      padding: 4px;
+      text-align: center;
+    }
+    .cam-side-selfie-box img {
+      width: 82px;
+      height: 62px;
+      object-fit: cover;
+      border-radius: 6px;
+      display: none;
+      border: 1px solid #12b76a;
+    }
+    .cam-side-selfie-caption {
+      font-size: 10px;
+      color: #475467;
+      margin-top: 3px;
+      line-height: 1.2;
+      word-break: break-word;
+    }
+    .c29-cam-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 9999;
+      background: rgba(15, 23, 42, 0.94);
+      backdrop-filter: blur(12px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .c29-cam-overlay.hidden {
+      display: none;
+    }
+    .c29-cam-modal {
+      background: white;
+      border-radius: 20px;
+      padding: 26px;
+      max-width: 440px;
+      width: 100%;
+      text-align: center;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    }
+    .c29-cam-modal-video-wrap {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      background: #0f172a;
+      border-radius: 14px;
+      overflow: hidden;
+      margin: 14px 0;
+    }
+    .c29-cam-modal-video-wrap video {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1);
+    }
+    .c29-cam-modal-warning {
+      background: #fef2f2;
+      border: 1px solid #fecaca;
+      color: #b91c1c;
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 13px;
+      margin: 10px 0 14px;
+      text-align: left;
+      display: none;
+    }
+    @media (max-width: 760px) {
+      .cam-side-card {
+        flex: 1 1 100%;
+      }
+    }
   </style>
 </head>
 
@@ -81,39 +220,59 @@
     </section>
 
     <section class="search-card">
-      <div class="filter-tabs" id="filterTabs">
-        <button type="button" class="filter-tab active" data-filter="name">NAME</button>
-        <button type="button" class="filter-tab" data-filter="class">CLASS</button>
-        <button type="button" class="filter-tab" data-filter="phone">PHONE</button>
-        <button type="button" class="filter-tab" data-filter="reg_no">REG NO</button>
-        <button type="button" class="filter-tab" data-filter="roll_no">ROLL NO</button>
-        <button type="button" class="filter-tab filter-tab-birthday" id="birthdayTab" data-filter="birthday">
-          <svg class="tab-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M20 21v-8a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8"/>
-            <path d="M4 16s.5-1 2-1 2.5 2 4 2 2.5-2 4-2 2.5 2 4 2 2-1 2-1"/>
-            <path d="M2 21h20"/>
-            <path d="M7 8v3"/>
-            <path d="M12 8v3"/>
-            <path d="M17 8v3"/>
-            <path d="M7 4h.01"/>
-            <path d="M12 4h.01"/>
-            <path d="M17 4h.01"/>
-          </svg>
-          <span>Birthday</span>
-        </button>
-      </div>
-      <div class="search-row" id="searchRow">
-        <div class="search-box" id="textSearchContainer">
-          <span>⌕</span>
-          <input id="searchInput" type="text" placeholder="Search student name..." autocomplete="off">
-          <button id="clearSearch" type="button" aria-label="Clear search">×</button>
+      <div class="search-and-cam-layout">
+        <div class="search-controls-col">
+          <div class="filter-tabs" id="filterTabs">
+            <button type="button" class="filter-tab active" data-filter="name">NAME</button>
+            <button type="button" class="filter-tab" data-filter="class">CLASS</button>
+            <button type="button" class="filter-tab" data-filter="phone">PHONE</button>
+            <button type="button" class="filter-tab" data-filter="reg_no">REG NO</button>
+            <button type="button" class="filter-tab" data-filter="roll_no">ROLL NO</button>
+            <button type="button" class="filter-tab filter-tab-birthday" id="birthdayTab" data-filter="birthday">
+              <svg class="tab-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20 21v-8a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8"/>
+                <path d="M4 16s.5-1 2-1 2.5 2 4 2 2.5-2 4-2 2.5 2 4 2 2-1 2-1"/>
+                <path d="M2 21h20"/>
+                <path d="M7 8v3"/>
+                <path d="M12 8v3"/>
+                <path d="M17 8v3"/>
+                <path d="M7 4h.01"/>
+                <path d="M12 4h.01"/>
+                <path d="M17 4h.01"/>
+              </svg>
+              <span>Birthday</span>
+            </button>
+          </div>
+          <div class="search-row" id="searchRow">
+            <div class="search-box" id="textSearchContainer">
+              <span>⌕</span>
+              <input id="searchInput" type="text" placeholder="Search student name..." autocomplete="off">
+              <button id="clearSearch" type="button" aria-label="Clear search">×</button>
+            </div>
+            <select id="classFilter" class="hidden" aria-label="Filter by class">
+              <option value="">All Classes</option>
+            </select>
+          </div>
+          <div class="helper-row" id="helperRow">
+            <span id="resultCount">Loading...</span>
+          </div>
         </div>
-        <select id="classFilter" class="hidden" aria-label="Filter by class">
-          <option value="">All Classes</option>
-        </select>
-      </div>
-      <div class="helper-row" id="helperRow">
-        <span id="resultCount">Loading...</span>
+
+        <aside class="cam-side-card" id="c29CameraSideCard" aria-label="Live Camera Security Monitor">
+          <div class="cam-side-header">
+            <span>📷 Camera Monitor</span>
+            <span class="cam-side-badge checking" id="dirCamBadge">Starting...</span>
+          </div>
+          <div class="cam-side-visuals">
+            <div class="cam-side-video-box">
+              <video id="dirSideVideo" autoplay muted playsinline></video>
+            </div>
+            <div class="cam-side-selfie-box">
+              <img id="dirLastSelfieImg" alt="Latest Captured Selfie">
+              <span class="cam-side-selfie-caption" id="dirLastSelfieLabel">Awaiting capture</span>
+            </div>
+          </div>
+        </aside>
       </div>
     </section>
 
@@ -232,6 +391,20 @@
     </section>
   </main>
 
+  <div class="c29-cam-overlay" id="c29DirCamOverlay" role="dialog" aria-modal="true" aria-labelledby="c29DirCamTitle">
+    <div class="c29-cam-modal">
+      <p class="eyebrow" style="margin-bottom: 6px;">LIVE SECURITY CHECK</p>
+      <h2 id="c29DirCamTitle" style="margin: 0 0 6px; font-size: 22px;">Camera &amp; Face Visibility Required</h2>
+      <p style="font-size: 13px; color: #475467; margin: 0;">Keep your camera ON with your face clearly visible. Hiding or covering the camera with a black screen stops access immediately.</p>
+      <div class="c29-cam-modal-video-wrap">
+        <video id="dirGateVideo" autoplay muted playsinline></video>
+      </div>
+      <div class="c29-cam-modal-warning" id="dirGateWarning"></div>
+      <button type="button" id="dirGateRetryBtn" style="display:none; width:100%; min-height:46px; border:none; border-radius:12px; background:#3347a7; color:white; font-weight:700; font-size:15px; cursor:pointer;">Retry Camera &amp; Unlock Database</button>
+    </div>
+  </div>
+
+  <script type="module" src="/c29-camera.js"></script>
   <script src="/script.js"></script>
 </body>
 

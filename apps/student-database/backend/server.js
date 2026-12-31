@@ -44,9 +44,38 @@ function parsePositiveIntId(rawId) {
   return num;
 }
 
+const SAFE_SELFIE_DATA_URL_REGEX = /^data:image\/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
+const MAX_SELFIE_DATA_URL_LEN = 450000;
+
+function sanitizeSelfieDataUrl(raw) {
+  if (raw === undefined || raw === null || raw === "") return null;
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > MAX_SELFIE_DATA_URL_LEN || !SAFE_SELFIE_DATA_URL_REGEX.test(trimmed)) {
+    return false;
+  }
+  return trimmed;
+}
+
 async function ensureSchema(pool) {
   await pool.query(`
     ALTER TABLE users ADD COLUMN IF NOT EXISTS password_type VARCHAR(20) DEFAULT 'rotation';
+  `);
+  await pool.query(`
+    ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS user_role VARCHAR(20) DEFAULT 'user';
+  `);
+  await pool.query(`
+    ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS selfie_image TEXT;
+  `);
+  await pool.query(`
+    ALTER TABLE user_activity_logs ADD COLUMN IF NOT EXISTS firebase_upload_id VARCHAR(128);
+  `);
+  await pool.query(`
+    ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS selfie_image TEXT;
+  `);
+  await pool.query(`
+    ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS firebase_upload_id VARCHAR(128);
   `);
   await pool.query(`
     UPDATE users
@@ -69,7 +98,7 @@ function createApp(options = {}) {
   const app = express();
   const userActivityRateLimit = new Map();
 
-  app.use(express.json());
+  app.use(express.json({ limit: "1mb" }));
   app.set("trust proxy", 1);
 
   function getEncryptionKey() {
@@ -103,10 +132,17 @@ function createApp(options = {}) {
     }
   }
 
-  async function logAudit(username, eventType, details) {
+  async function logAudit(username, eventType, details, extra = {}) {
     try {
-      const query = "INSERT INTO audit_logs (username, event_type, details, created_at) VALUES ($1, $2, $3, $4)";
-      await pool.query(query, [username, eventType, details, Date.now()]);
+      const selfieImage = typeof extra.selfie_image === "string" ? extra.selfie_image : null;
+      const firebaseUploadId = typeof extra.firebase_upload_id === "string"
+        ? extra.firebase_upload_id.slice(0, 128)
+        : null;
+      const query = `
+        INSERT INTO audit_logs (username, event_type, details, selfie_image, firebase_upload_id, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6)
+      `;
+      await pool.query(query, [username, eventType, details, selfieImage, firebaseUploadId, Date.now()]);
     } catch (err) {
       console.error("Failed to write audit log", err);
     }
@@ -116,13 +152,15 @@ function createApp(options = {}) {
     try {
       const query = `
         INSERT INTO user_activity_logs (
-          username, user_id, action_type, search_field, search_value,
-          student_id, student_name, registration_number, class_name, details, created_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+          username, user_id, user_role, action_type, search_field, search_value,
+          student_id, student_name, registration_number, class_name, details,
+          selfie_image, firebase_upload_id, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
       `;
       await pool.query(query, [
         username || null,
         userId || null,
+        data.user_role || "user",
         actionType,
         data.search_field || null,
         data.search_value || null,
@@ -131,6 +169,8 @@ function createApp(options = {}) {
         data.registration_number || null,
         data.class_name || null,
         data.details || null,
+        typeof data.selfie_image === "string" ? data.selfie_image : null,
+        typeof data.firebase_upload_id === "string" ? data.firebase_upload_id.slice(0, 128) : null,
         Date.now()
       ]);
     } catch (err) {
@@ -237,14 +277,21 @@ function createApp(options = {}) {
   app.use(express.static(path.join(__dirname, "../frontend")));
 
   app.post("/api/login", async (req, res) => {
-    const { username, password } = req.body || {};
+    const { username, password, selfie_image, firebase_upload_id } = req.body || {};
     if (!username || !password) return res.status(400).json({ error: "Missing credentials" });
+
+    const sanitizedSelfie = sanitizeSelfieDataUrl(selfie_image);
+    if (sanitizedSelfie === false) {
+      return res.status(400).json({ error: "Invalid selfie image format" });
+    }
 
     const userRes = await pool.query("SELECT * FROM users WHERE username = $1 AND is_active = 1", [String(username).trim()]);
     let user = userRes.rows[0];
 
     if (!user) {
-      await logAudit(String(username), "login_failed", "User not found or disabled");
+      await logAudit(String(username), "login_failed", "User not found or disabled", {
+        selfie_image: sanitizedSelfie
+      });
       return res.status(401).json({ error: "Invalid username or password" });
     }
 
@@ -254,7 +301,9 @@ function createApp(options = {}) {
 
     const match = bcrypt.compareSync(String(password), user.password_hash);
     if (!match) {
-      await logAudit(user.username, "login_failed", "Invalid password");
+      await logAudit(user.username, "login_failed", "Invalid password", {
+        selfie_image: sanitizedSelfie
+      });
       return res.status(401).json({ error: "Invalid username or password" });
     }
 
@@ -264,11 +313,17 @@ function createApp(options = {}) {
     req.session.password_version = user.password_version;
     req.session.session_version = user.session_version;
 
-    await logAudit(user.username, "login_success", "User logged in successfully");
-    if (user.role === "user") {
-      await logUserActivity(user.username, user.id, "LOGIN");
-    }
-    res.json({ success: true, role: user.role });
+    await logAudit(user.username, "login_success", "User logged in successfully", {
+      selfie_image: sanitizedSelfie,
+      firebase_upload_id
+    });
+    await logUserActivity(user.username, user.id, "LOGIN", {
+      user_role: user.role,
+      details: `${user.username} (${user.role}) logged in`,
+      selfie_image: sanitizedSelfie,
+      firebase_upload_id
+    });
+    res.json({ success: true, role: user.role, username: user.username });
   });
 
   app.post("/api/logout", (req, res) => {
@@ -374,9 +429,12 @@ function createApp(options = {}) {
   app.use("/api/admin", requireApiAuth, requireAdmin);
 
   app.post("/api/activity/log", requireApiAuth, async (req, res) => {
-    if (req.user.role !== "user") return res.status(403).json({ error: "Only normal users can log activity here" });
+    const { action_type, search_field, search_value, student_id, selfie_image, firebase_upload_id } = req.body || {};
 
-    const { action_type, search_field, search_value, student_id } = req.body || {};
+    const sanitizedSelfie = sanitizeSelfieDataUrl(selfie_image);
+    if (sanitizedSelfie === false) {
+      return res.status(400).json({ error: "Invalid selfie image format" });
+    }
 
     const allowedActions = ["SEARCH", "FILTER", "VIEW_STUDENT", "VIEW_STUDENT_DETAILS"];
     if (!allowedActions.includes(action_type)) {
@@ -391,7 +449,7 @@ function createApp(options = {}) {
       if (lastAct.action === action_type && lastAct.search_value === search_value && lastAct.student_id === student_id) {
         return res.json({ success: true, duplicate: true });
       }
-      if (now - lastAct.time < 500) {
+      if (lastAct.action === action_type && now - lastAct.time < 400) {
         return res.status(429).json({ error: "Too many requests" });
       }
     }
@@ -427,13 +485,26 @@ function createApp(options = {}) {
       }
     }
 
+    let readableDetails = null;
+    if (action_type === "SEARCH") {
+      readableDetails = `${req.user.username} logged in & searched ${search_field}: "${String(search_value || "").substring(0, 100)}"`;
+    } else if (action_type === "FILTER") {
+      readableDetails = `${req.user.username} filtered ${search_field}: "${String(search_value || "").substring(0, 100)}"`;
+    } else if (final_student_name) {
+      readableDetails = `${req.user.username} viewed ${final_student_name} (${final_reg_no})`;
+    }
+
     await logUserActivity(req.user.username, req.user.id, action_type, {
+      user_role: req.user.role,
       search_field: search_field || null,
       search_value: search_value ? String(search_value).substring(0, 100) : null,
       student_id: student_id ? parsePositiveIntId(student_id) : null,
       student_name: final_student_name,
       registration_number: final_reg_no,
-      class_name: final_class
+      class_name: final_class,
+      details: readableDetails,
+      selfie_image: sanitizedSelfie,
+      firebase_upload_id
     });
 
     res.json({ success: true });

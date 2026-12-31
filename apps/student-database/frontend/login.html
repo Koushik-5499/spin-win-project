@@ -96,6 +96,94 @@
       margin-top: 15px;
       min-height: 20px;
     }
+    .cam-gate-panel {
+      background: #f8faff;
+      border: 1px solid #d8deea;
+      border-radius: 14px;
+      padding: 12px;
+      margin-bottom: 18px;
+      text-align: center;
+    }
+    .cam-video-wrap {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      background: #0f172a;
+      border-radius: 10px;
+      overflow: hidden;
+      margin-bottom: 10px;
+    }
+    .cam-video-wrap video {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1);
+    }
+    .cam-face-oval {
+      position: absolute;
+      inset: 0;
+      margin: auto;
+      width: 48%;
+      height: 70%;
+      border: 2px dashed rgba(56, 189, 248, 0.8);
+      border-radius: 50%;
+      pointer-events: none;
+    }
+    .cam-status-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 700;
+      margin-bottom: 6px;
+    }
+    .cam-badge {
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .cam-badge.checking { background: #fef3c7; color: #92400e; }
+    .cam-badge.granted { background: #d1fae5; color: #065f46; }
+    .cam-badge.error { background: #fee2e2; color: #991b1b; }
+    .cam-warning {
+      display: none;
+      background: #fef2f2;
+      border: 1px solid #fecaca;
+      color: #b91c1c;
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12px;
+      text-align: left;
+      margin-top: 8px;
+    }
+    .cam-captured-strip {
+      display: none;
+      align-items: center;
+      gap: 10px;
+      background: #ecfdf3;
+      border: 1px solid #a6f4c5;
+      border-radius: 10px;
+      padding: 6px 10px;
+      margin-top: 8px;
+      text-align: left;
+      font-size: 12px;
+      color: #027a48;
+      font-weight: 600;
+    }
+    .cam-captured-strip img {
+      width: 42px;
+      height: 42px;
+      object-fit: cover;
+      border-radius: 8px;
+      border: 1px solid #12b76a;
+    }
+    .login-locked-fields {
+      opacity: 0.45;
+      pointer-events: none;
+      transition: opacity 0.2s;
+    }
   </style>
 </head>
 <body>
@@ -103,25 +191,43 @@
     <div class="login-card">
       <p class="eyebrow" style="margin-bottom: 12px;">C29 DIRECTORY</p>
       <h1>Student Database</h1>
-      <p>Please login to access the database</p>
-      
-      <form id="loginForm">
+      <p style="margin-bottom: 18px;">Show your face clearly on camera before entering credentials</p>
+
+      <div class="cam-gate-panel" id="loginCamPanel">
+        <div class="cam-status-row">
+          <span>📷 Compulsory Face Check</span>
+          <span class="cam-badge checking" id="loginCamBadge">Starting Camera...</span>
+        </div>
+        <div class="cam-video-wrap">
+          <video id="loginCamVideo" autoplay muted playsinline></video>
+          <div class="cam-face-oval"></div>
+        </div>
+        <button type="button" id="loginCamRetryBtn" style="display:none; width:100%; padding:8px 12px; border-radius:8px; border:1px solid #3347a7; background:#eef2ff; color:#3347a7; font-weight:700; font-size:13px; cursor:pointer; margin-top:4px;">Retry Camera Verification</button>
+        <div class="cam-warning" id="loginCamWarning"></div>
+        <div class="cam-captured-strip" id="loginCamCapturedStrip">
+          <img id="loginCamCapturedImg" alt="Captured Face">
+          <span>Face verified &amp; captured to Firebase. You may now log in.</span>
+        </div>
+      </div>
+
+      <form id="loginForm" class="login-locked-fields">
         <div class="form-group">
           <label for="username">Username</label>
-          <input type="text" id="username" required autocomplete="username">
+          <input type="text" id="username" required autocomplete="username" disabled>
         </div>
         <div class="form-group">
           <label for="password">Password</label>
           <div class="input-wrapper">
-            <input type="password" id="password" required autocomplete="current-password">
+            <input type="password" id="password" required autocomplete="current-password" disabled>
             <button type="button" class="toggle-password" id="togglePassword">Show</button>
           </div>
         </div>
-        <button type="submit" class="login-btn" id="loginBtn">Login</button>
+        <button type="submit" class="login-btn" id="loginBtn" disabled>Camera Verification Required</button>
         <div class="error-msg" id="errorMsg"></div>
       </form>
     </div>
   </div>
+  <script type="module" src="/c29-camera.js"></script>
   <script src="/login.js"></script>
 </body>
 </html>

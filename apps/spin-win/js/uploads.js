@@ -9,12 +9,14 @@ import {
   storage,
   ref,
   uploadBytes,
+  getDownloadURL,
   saveVisitorUpload,
   isFirebaseConfigured,
   getOrCreateParticipantId
 } from './firebase-config.js';
 
 export const MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024; // Strictly < 5 MB
+export const MAX_FIRESTORE_FALLBACK_LENGTH = 650000;
 export const ALLOWED_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
 
 const MIME_TO_EXT = {
@@ -35,10 +37,54 @@ function resolveDeps(overrides = {}) {
     storage: overrides.storage !== undefined ? overrides.storage : storage,
     ref: overrides.ref || ref,
     uploadBytes: overrides.uploadBytes || uploadBytes,
+    getDownloadURL: overrides.getDownloadURL || getDownloadURL,
     saveVisitorUpload: overrides.saveVisitorUpload || saveVisitorUpload,
     isFirebaseConfigured: overrides.isFirebaseConfigured || isFirebaseConfigured,
     getOrCreateParticipantId: overrides.getOrCreateParticipantId || getOrCreateParticipantId
   };
+}
+
+export async function compressDataUrlForFirestore(dataUrl, maxWidth = 540, quality = 0.68) {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') {
+    return dataUrl.length <= MAX_FIRESTORE_FALLBACK_LENGTH ? dataUrl : null;
+  }
+  return await new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        let w = img.naturalWidth || maxWidth;
+        let h = img.naturalHeight || Math.round(maxWidth * 0.75);
+        if (w > maxWidth) {
+          h = Math.max(1, Math.round((h * maxWidth) / w));
+          w = maxWidth;
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, w, h);
+
+        let q = quality;
+        let out = canvas.toDataURL('image/jpeg', q);
+        while (out.length > MAX_FIRESTORE_FALLBACK_LENGTH && q > 0.35) {
+          q -= 0.1;
+          out = canvas.toDataURL('image/jpeg', q);
+        }
+        if (out.length > MAX_FIRESTORE_FALLBACK_LENGTH) {
+          const scale = 0.65;
+          canvas.width = Math.max(160, Math.round(w * scale));
+          canvas.height = Math.max(120, Math.round(h * scale));
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          out = canvas.toDataURL('image/jpeg', 0.55);
+        }
+        resolve(out.length <= MAX_FIRESTORE_FALLBACK_LENGTH ? out : null);
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = dataUrl;
+  });
 }
 
 function buildValidatedGalleryFileName(participantId, timestamp, originalName, mimeType) {
@@ -76,10 +122,10 @@ export function fileToDataUrl(file) {
 }
 
 /**
- * Upload a captured camera photo to Firebase Storage and record its Storage reference in Firestore.
- * Never falls back to saving Base64 DataURLs in Firestore or localStorage.
+ * Upload a captured camera photo to Firebase Storage and save URL/reference in Firestore.
+ * When Cloud Storage is unavailable/unprovisioned, stores a compressed JPEG image safely in Firestore.
  */
-export async function uploadCameraCapture(dataUrl, depsOverride = {}) {
+export async function uploadCameraCapture(dataUrl, depsOverride = {}, extraMetadata = {}) {
   if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
     const msg = 'No valid camera capture image found to upload.';
     notifyUploadError(msg);
@@ -87,7 +133,7 @@ export async function uploadCameraCapture(dataUrl, depsOverride = {}) {
   }
 
   const deps = resolveDeps(depsOverride);
-  const participantId = deps.getOrCreateParticipantId();
+  const participantId = extraMetadata.participantId || deps.getOrCreateParticipantId();
   const timestamp = Date.now();
   const imageBlob = await dataUrlToBlob(dataUrl);
   const contentType = ALLOWED_MIME_TYPES.includes(imageBlob.type) ? imageBlob.type : 'image/jpeg';
@@ -104,49 +150,62 @@ export async function uploadCameraCapture(dataUrl, depsOverride = {}) {
     throw new Error(msg);
   }
 
-  if (!deps.storage || !deps.isFirebaseConfigured()) {
-    const msg = 'Firebase Storage is not configured or unavailable. Camera photo was not saved.';
-    notifyUploadError(msg);
-    throw new Error(msg);
-  }
-
   const ext = MIME_TO_EXT[contentType] || 'jpg';
-  const fileName = `selfie_${participantId}_${timestamp}.${ext}`;
+  const fileName = extraMetadata.fileName || `selfie_${participantId}_${timestamp}.${ext}`;
   const storagePath = `visitor_uploads/${participantId}/${fileName}`;
   const capturedAt = new Date().toISOString();
 
-  let fileReference;
-  try {
-    console.log(`🚀 [Firebase Storage] Uploading camera image to ${storagePath}...`);
-    const fileRef = deps.ref(deps.storage, storagePath);
-    const uploadResult = await deps.uploadBytes(fileRef, imageBlob, {
-      contentType,
-      customMetadata: {
-        participantId,
-        uploadType: 'camera',
-        capturedAt
-      }
-    });
-    fileReference = uploadResult?.metadata?.fullPath || storagePath;
-    console.log('✓ [Firebase Storage] Camera upload completed:', fileReference);
-  } catch (err) {
-    const msg = `Camera upload failed (${err?.message || 'Storage error'}). Please retry.`;
-    console.error('✗ [Firebase Storage] Camera upload failed:', err?.message || err);
-    notifyUploadError(msg);
-    throw new Error(msg);
+  let fileReference = '';
+  let downloadURL = '';
+  let isCloudUpload = false;
+
+  if (deps.storage && deps.isFirebaseConfigured()) {
+    try {
+      console.log(`🚀 [Firebase Storage] Uploading camera image to ${storagePath}...`);
+      const fileRef = deps.ref(deps.storage, storagePath);
+      const uploadResult = await deps.uploadBytes(fileRef, imageBlob, {
+        contentType,
+        customMetadata: {
+          participantId,
+          uploadType: 'camera',
+          capturedAt
+        }
+      });
+      fileReference = uploadResult?.metadata?.fullPath || storagePath;
+      try {
+        downloadURL = await deps.getDownloadURL(uploadResult?.ref || fileRef);
+      } catch {}
+      isCloudUpload = true;
+      console.log('✓ [Firebase Storage] Camera upload completed:', fileReference);
+    } catch (err) {
+      console.warn('⚠️ [Firebase Storage] Cloud upload unavailable, compressing photo for Firestore storage:', err?.message || err);
+    }
+  }
+
+  if (!fileReference && !downloadURL) {
+    const compressed = await compressDataUrlForFirestore(dataUrl, 540, 0.68);
+    if (!compressed) {
+      const msg = 'Camera upload failed: Storage unavailable and image could not be compressed.';
+      notifyUploadError(msg);
+      throw new Error(msg);
+    }
+    downloadURL = compressed;
+    fileReference = compressed;
   }
 
   const saveResult = await deps.saveVisitorUpload({
     participantId,
     fileName,
+    ...(downloadURL ? { downloadURL } : {}),
     fileReference,
     uploadType: 'camera',
     uploadedAt: capturedAt,
-    consentStatus: 'granted'
+    consentStatus: 'granted',
+    ...extraMetadata
   });
 
   if (!saveResult || saveResult.success === false) {
-    const msg = `Upload succeeded in Storage, but saving Firestore metadata failed (${saveResult?.error || 'unknown error'}).`;
+    const msg = `Saving photo record to Firestore failed (${saveResult?.error || 'unknown error'}).`;
     console.error('✗ [Firestore] visitor_uploads save failed:', saveResult?.error);
     notifyUploadError(msg);
     throw new Error(msg);
@@ -154,18 +213,20 @@ export async function uploadCameraCapture(dataUrl, depsOverride = {}) {
 
   return {
     success: true,
+    id: saveResult.id,
     fileName,
     fileReference,
+    downloadURL: downloadURL || fileReference,
     previewDataUrl: dataUrl,
     uploadType: 'camera',
-    isCloudUpload: true,
+    isCloudUpload,
     firestoreResult: saveResult
   };
 }
 
 /**
- * Upload a visitor-selected gallery image to Firebase Storage and record its Storage reference in Firestore.
- * Never falls back to saving Base64 DataURLs in Firestore or localStorage.
+ * Upload a visitor-selected gallery image to Firebase Storage and save URL/reference in Firestore.
+ * When Cloud Storage is unavailable/unprovisioned, stores a compressed JPEG image safely in Firestore.
  */
 export async function uploadGalleryImage(file, depsOverride = {}) {
   if (!file) {
@@ -187,43 +248,56 @@ export async function uploadGalleryImage(file, depsOverride = {}) {
   }
 
   const deps = resolveDeps(depsOverride);
-  if (!deps.storage || !deps.isFirebaseConfigured()) {
-    const msg = 'Firebase Storage is not configured or unavailable. Gallery image was not saved.';
-    notifyUploadError(msg);
-    throw new Error(msg);
-  }
-
   const participantId = deps.getOrCreateParticipantId();
   const timestamp = Date.now();
   const fileName = buildValidatedGalleryFileName(participantId, timestamp, file.name, file.type);
   const storagePath = `visitor_uploads/${participantId}/${fileName}`;
   const uploadedAt = new Date().toISOString();
 
-  let fileReference;
-  try {
-    console.log(`🚀 [Firebase Storage] Uploading gallery file to ${storagePath}...`);
-    const fileRef = deps.ref(deps.storage, storagePath);
-    const uploadResult = await deps.uploadBytes(fileRef, file, {
-      contentType: file.type,
-      customMetadata: {
-        participantId,
-        originalName: String(file.name || fileName),
-        uploadType: 'gallery',
-        uploadedAt
-      }
-    });
-    fileReference = uploadResult?.metadata?.fullPath || storagePath;
-    console.log('✓ [Firebase Storage] Gallery upload completed:', fileReference);
-  } catch (err) {
-    const msg = `Gallery upload failed (${err?.message || 'Storage error'}). Please retry.`;
-    console.error('✗ [Firebase Storage] Gallery upload failed:', err?.message || err);
-    notifyUploadError(msg);
-    throw new Error(msg);
+  let fileReference = '';
+  let downloadURL = '';
+  let isCloudUpload = false;
+
+  if (deps.storage && deps.isFirebaseConfigured()) {
+    try {
+      console.log(`🚀 [Firebase Storage] Uploading gallery file to ${storagePath}...`);
+      const fileRef = deps.ref(deps.storage, storagePath);
+      const uploadResult = await deps.uploadBytes(fileRef, file, {
+        contentType: file.type,
+        customMetadata: {
+          participantId,
+          originalName: String(file.name || fileName),
+          uploadType: 'gallery',
+          uploadedAt
+        }
+      });
+      fileReference = uploadResult?.metadata?.fullPath || storagePath;
+      try {
+        downloadURL = await deps.getDownloadURL(uploadResult?.ref || fileRef);
+      } catch {}
+      isCloudUpload = true;
+      console.log('✓ [Firebase Storage] Gallery upload completed:', fileReference);
+    } catch (err) {
+      console.warn('⚠️ [Firebase Storage] Cloud gallery upload unavailable, compressing photo for Firestore:', err?.message || err);
+    }
+  }
+
+  if (!fileReference && !downloadURL) {
+    const rawDataUrl = await fileToDataUrl(file);
+    const compressed = await compressDataUrlForFirestore(rawDataUrl, 640, 0.68);
+    if (!compressed) {
+      const msg = 'Gallery upload failed: Storage unavailable and image exceeds compressed size limit.';
+      notifyUploadError(msg);
+      throw new Error(msg);
+    }
+    downloadURL = compressed;
+    fileReference = compressed;
   }
 
   const saveResult = await deps.saveVisitorUpload({
     participantId,
     fileName: file.name || fileName,
+    ...(downloadURL ? { downloadURL } : {}),
     fileReference,
     uploadType: 'gallery',
     uploadedAt,
@@ -231,7 +305,7 @@ export async function uploadGalleryImage(file, depsOverride = {}) {
   });
 
   if (!saveResult || saveResult.success === false) {
-    const msg = `Upload succeeded in Storage, but saving Firestore metadata failed (${saveResult?.error || 'unknown error'}).`;
+    const msg = `Saving gallery metadata to Firestore failed (${saveResult?.error || 'unknown error'}).`;
     console.error('✗ [Firestore] visitor_uploads save failed:', saveResult?.error);
     notifyUploadError(msg);
     throw new Error(msg);
@@ -239,10 +313,12 @@ export async function uploadGalleryImage(file, depsOverride = {}) {
 
   return {
     success: true,
+    id: saveResult.id,
     fileName: file.name || fileName,
     fileReference,
+    downloadURL: downloadURL || fileReference,
     uploadType: 'gallery',
-    isCloudUpload: true,
+    isCloudUpload,
     firestoreResult: saveResult
   };
 }
