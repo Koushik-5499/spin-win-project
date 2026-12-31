@@ -1,0 +1,433 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const http = require("node:http");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+const { DatabaseSync } = require("node:sqlite");
+const session = require("express-session");
+const bcrypt = require("bcryptjs");
+
+const { resolveAppMode, validateStudentEnv, createGateway } = require("../server");
+
+const ROOT_DIR = path.resolve(__dirname, "..");
+
+function createTestPgPool() {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT UNIQUE NOT NULL,
+      password_hash TEXT NOT NULL,
+      role TEXT DEFAULT 'user',
+      password_created_at INTEGER,
+      password_expires_at INTEGER,
+      password_version INTEGER DEFAULT 1,
+      password_encrypted_current TEXT,
+      created_at INTEGER,
+      updated_at INTEGER,
+      is_active INTEGER DEFAULT 1,
+      session_version INTEGER DEFAULT 1,
+      last_seen_at INTEGER
+    );
+    CREATE TABLE audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT,
+      event_type TEXT,
+      details TEXT,
+      created_at INTEGER
+    );
+    CREATE TABLE security_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      password_rotation_enabled INTEGER DEFAULT 1,
+      password_rotation_days INTEGER DEFAULT 7,
+      updated_at INTEGER,
+      updated_by TEXT
+    );
+    INSERT INTO security_settings (id, password_rotation_enabled, password_rotation_days) VALUES (1, 1, 7);
+    CREATE TABLE user_activity_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT,
+      user_id INTEGER,
+      action_type TEXT,
+      search_field TEXT,
+      search_value TEXT,
+      student_id INTEGER,
+      student_name TEXT,
+      registration_number TEXT,
+      class_name TEXT,
+      details TEXT,
+      created_at INTEGER
+    );
+    CREATE TABLE students (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      class TEXT NOT NULL,
+      roll_no TEXT NOT NULL,
+      reg_no TEXT NOT NULL,
+      phone TEXT,
+      email TEXT,
+      course_name TEXT,
+      parent_name TEXT,
+      parent_phone TEXT,
+      gender TEXT,
+      dob TEXT,
+      blood_group TEXT,
+      address TEXT,
+      source_class_sheet TEXT,
+      source_detail_sheet TEXT
+    );
+    CREATE TABLE session (
+      sid TEXT PRIMARY KEY,
+      sess TEXT NOT NULL,
+      expire INTEGER NOT NULL
+    );
+  `);
+
+  let ended = false;
+  function translateSql(rawSql, params) {
+    let sql = rawSql.trim();
+    if (/ALTER TABLE users ADD COLUMN IF NOT EXISTS password_type/i.test(sql)) {
+      const cols = db.prepare("PRAGMA table_info(users)").all();
+      if (cols.some((c) => c.name === "password_type")) {
+        return { noop: true };
+      }
+      sql = "ALTER TABLE users ADD COLUMN password_type TEXT DEFAULT 'rotation'";
+    }
+    sql = sql.replace(/COUNT\(\*\)::int/gi, "CAST(COUNT(*) AS INTEGER)");
+    sql = sql.replace(/ILIKE/gi, "LIKE");
+    sql = sql.replace(/\(sess->>'([^']+)'\)/g, "json_extract(sess, '$.$1')");
+
+    const reorderedParams = [];
+    sql = sql.replace(/\$(\d+)/g, (_, numStr) => {
+      reorderedParams.push(params[Number(numStr) - 1]);
+      return "?";
+    });
+    return { sql, params: reorderedParams, noop: false };
+  }
+
+  function runQuery(rawSql, params = []) {
+    const translated = translateSql(rawSql, params);
+    if (translated.noop) return { rows: [], rowCount: 0 };
+    const { sql, params: finalParams } = translated;
+    const isSelect = /^\s*SELECT/i.test(sql);
+    const hasReturning = /\bRETURNING\b/i.test(sql);
+    const stmt = db.prepare(sql);
+    if (isSelect || hasReturning) {
+      const rows = stmt.all(...finalParams);
+      return { rows, rowCount: rows.length };
+    }
+    const info = stmt.run(...finalParams);
+    return { rows: [], rowCount: info.changes };
+  }
+
+  return {
+    db,
+    isEnded: () => ended,
+    async query(sql, params = []) {
+      return runQuery(sql, params);
+    },
+    async connect() {
+      return {
+        query: async (sql, params = []) => runQuery(sql, params),
+        release() {}
+      };
+    },
+    async end() {
+      ended = true;
+      db.close();
+    }
+  };
+}
+
+async function httpRequest(baseUrl, targetPath, options = {}) {
+  const res = await fetch(`${baseUrl}${targetPath}`, {
+    method: options.method || "GET",
+    headers: {
+      ...(options.body ? { "Content-Type": "application/json" } : {}),
+      ...(options.cookie ? { Cookie: options.cookie } : {})
+    },
+    body: options.body ? JSON.stringify(options.body) : undefined,
+    redirect: options.redirect || "manual"
+  });
+  const text = await res.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {}
+  return {
+    status: res.status,
+    headers: res.headers,
+    text,
+    json,
+    setCookie: res.headers.get("set-cookie")
+  };
+}
+
+async function getFreePort() {
+  return await new Promise((resolve, reject) => {
+    const srv = http.createServer();
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+    srv.on("error", reject);
+  });
+}
+
+function spawnGatewayProcess(envOverrides) {
+  const cleanEnv = {
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+    NODE_ENV: "test",
+    ...envOverrides
+  };
+  return spawn(process.execPath, [path.join(ROOT_DIR, "server.js")], {
+    cwd: ROOT_DIR,
+    env: cleanEnv,
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+}
+
+async function waitForHealth(baseUrl, timeoutMs = 5000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const res = await fetch(`${baseUrl}/health`);
+      if (res.ok) return await res.json();
+    } catch {}
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  throw new Error(`Timed out waiting for ${baseUrl}/health`);
+}
+
+test("resolveAppMode handles spin, student, default, and rejects invalid modes", () => {
+  assert.equal(resolveAppMode(undefined), "spin");
+  assert.equal(resolveAppMode(""), "spin");
+  assert.equal(resolveAppMode("   "), "spin");
+  assert.equal(resolveAppMode("spin"), "spin");
+  assert.equal(resolveAppMode("SPIN"), "spin");
+  assert.equal(resolveAppMode("student"), "student");
+  assert.equal(resolveAppMode(" Student "), "student");
+
+  assert.throws(() => resolveAppMode("invalid"), /Invalid APP_MODE/);
+  assert.throws(() => resolveAppMode("both"), /Invalid APP_MODE/);
+});
+
+test("validateStudentEnv fails fast when required C29 variables are missing without leaking secrets", () => {
+  assert.throws(
+    () => validateStudentEnv({ DATABASE_URL: "", SESSION_SECRET: "secret-abc", PASSWORD_ENCRYPTION_KEY: "" }),
+    (err) => {
+      assert.match(err.message, /DATABASE_URL/);
+      assert.match(err.message, /PASSWORD_ENCRYPTION_KEY/);
+      assert.doesNotMatch(err.message, /secret-abc/);
+      return true;
+    }
+  );
+});
+
+test("Spin mode subprocess starts without DB secrets, serves Spin & Win, blocks /api/*, and isolates C29", async () => {
+  const port = await getFreePort();
+  const child = spawnGatewayProcess({ APP_MODE: "spin", PORT: String(port) });
+  let stderr = "";
+  child.stderr.on("data", (d) => {
+    stderr += d.toString();
+  });
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const health = await waitForHealth(baseUrl);
+    assert.deepEqual(health, { status: "ok", mode: "spin" });
+
+    const rootRes = await httpRequest(baseUrl, "/");
+    assert.equal(rootRes.status, 200);
+    assert.match(rootRes.text, /SPIN & WIN BIG!/);
+    assert.equal(rootRes.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(rootRes.headers.get("x-frame-options"), "DENY");
+    assert.equal(rootRes.headers.get("x-xss-protection"), "1; mode=block");
+    assert.equal(rootRes.headers.get("referrer-policy"), "strict-origin-when-cross-origin");
+    assert.equal(rootRes.headers.get("permissions-policy"), "camera=(self), geolocation=(self)");
+
+    const adminRes = await httpRequest(baseUrl, "/admin");
+    assert.equal(adminRes.status, 200);
+    assert.match(adminRes.text, /Administrator Portal/);
+
+    const loginCleanRes = await httpRequest(baseUrl, "/login");
+    assert.equal(loginCleanRes.status, 200);
+    assert.match(loginCleanRes.text, /Administrator Portal/);
+
+    const dashRes = await httpRequest(baseUrl, "/dashboard");
+    assert.equal(dashRes.status, 200);
+    assert.match(dashRes.text, /Executive Admin Dashboard/);
+
+    const privacyRes = await httpRequest(baseUrl, "/privacy");
+    assert.equal(privacyRes.status, 200);
+
+    const termsRes = await httpRequest(baseUrl, "/terms");
+    assert.equal(termsRes.status, 200);
+
+    const cssRes = await httpRequest(baseUrl, "/css/style.css");
+    assert.equal(cssRes.status, 200);
+    assert.match(cssRes.headers.get("content-type") || "", /text\/css/);
+
+    const jsRes = await httpRequest(baseUrl, "/js/spin.js");
+    assert.equal(jsRes.status, 200);
+    assert.match(jsRes.headers.get("content-type") || "", /javascript/);
+
+    const svgRes = await httpRequest(baseUrl, "/assets/icons/camera.svg");
+    assert.equal(svgRes.status, 200);
+    assert.match(svgRes.headers.get("content-type") || "", /image\/svg\+xml/);
+
+    const apiRes = await httpRequest(baseUrl, "/api/students");
+    assert.equal(apiRes.status, 404);
+    assert.deepEqual(apiRes.json, { error: "Not found" });
+
+    const vercelRes = await httpRequest(baseUrl, "/vercel.json");
+    assert.equal(vercelRes.status, 404);
+    assert.deepEqual(vercelRes.json, { error: "Not found" });
+
+    const missingCss = await httpRequest(baseUrl, "/css/does-not-exist.css");
+    assert.equal(missingCss.status, 404);
+    assert.deepEqual(missingCss.json, { error: "Not found" });
+
+    const switchRes = await httpRequest(baseUrl, "/mode?set=student");
+    assert.equal(switchRes.status, 404);
+
+    assert.equal(stderr, "");
+  } finally {
+    child.kill("SIGTERM");
+    const exitCode = await new Promise((resolve) => child.on("close", resolve));
+    assert.equal(exitCode, 0);
+  }
+});
+
+test("Missing APP_MODE defaults to spin mode", async () => {
+  const port = await getFreePort();
+  const child = spawnGatewayProcess({ PORT: String(port) });
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const health = await waitForHealth(baseUrl);
+    assert.deepEqual(health, { status: "ok", mode: "spin" });
+  } finally {
+    child.kill("SIGTERM");
+    await new Promise((resolve) => child.on("close", resolve));
+  }
+});
+
+test("Invalid APP_MODE and student mode with missing env vars fail fast on startup", async () => {
+  for (const envCase of [
+    { APP_MODE: "invalid-mode" },
+    { APP_MODE: "student" }
+  ]) {
+    const port = await getFreePort();
+    const child = spawnGatewayProcess({ ...envCase, PORT: String(port) });
+    let stderr = "";
+    child.stderr.on("data", (d) => {
+      stderr += d.toString();
+    });
+    const exitCode = await new Promise((resolve) => child.on("close", resolve));
+    assert.equal(exitCode, 1);
+    assert.match(stderr, /Gateway startup failed:/);
+  }
+});
+
+test("createGateway in spin mode does not require or load C29 server module or pg", async () => {
+  const c29Path = path.join(ROOT_DIR, "apps", "student-database", "backend", "server.js");
+  delete require.cache[require.resolve(c29Path)];
+  const gw = await createGateway({ mode: "spin" });
+  try {
+    assert.equal(gw.mode, "spin");
+    assert.equal(require.cache[c29Path], undefined);
+  } finally {
+    await gw.close();
+  }
+});
+
+test("Student mode mounts C29 with sessions, APIs, mode isolation, and graceful close", async () => {
+  const pool = createTestPgPool();
+  const now = Date.now();
+  const hash = bcrypt.hashSync("StudentTestPass1!", 4);
+  await pool.query(
+    `INSERT INTO users (username, password_hash, role, password_created_at, password_expires_at, password_version, created_at, updated_at, is_active, session_version)
+     VALUES ($1, $2, 'admin', $3, NULL, 1, $3, $3, 1, 1)`,
+    ["admin", hash, now]
+  );
+  await pool.query(
+    `INSERT INTO students (name, class, roll_no, reg_no, phone, dob) VALUES ($1, $2, $3, $4, $5, $6)`,
+    ["Alice Test", "CSE-A", "1", "REG001", "9876543210", "31-Dec-2007"]
+  );
+
+  const gw = await createGateway({
+    mode: "student",
+    env: {
+      APP_MODE: "student",
+      DATABASE_URL: "postgresql://test:test@localhost:5432/testdb",
+      SESSION_SECRET: "test-session-secret",
+      PASSWORD_ENCRYPTION_KEY: "test-encryption-key"
+    },
+    pool,
+    sessionStore: new session.MemoryStore(),
+    rotationIntervalMs: 600000
+  });
+
+  const server = http.createServer(gw.app);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const health = await httpRequest(baseUrl, "/health");
+    assert.equal(health.status, 200);
+    assert.deepEqual(health.json, { status: "ok", mode: "student" });
+
+    // Unauthenticated / redirects to /login.html
+    const unauthRoot = await httpRequest(baseUrl, "/");
+    assert.equal(unauthRoot.status, 302);
+    assert.equal(unauthRoot.headers.get("location"), "/login.html");
+
+    const loginPage = await httpRequest(baseUrl, "/login.html");
+    assert.equal(loginPage.status, 200);
+    assert.match(loginPage.text, /C29 DIRECTORY/);
+
+    const styleRes = await httpRequest(baseUrl, "/style.css");
+    assert.equal(styleRes.status, 200);
+
+    // Spin & Win routes must NOT leak in student mode
+    const spinJs = await httpRequest(baseUrl, "/js/spin.js");
+    assert.equal(spinJs.status, 404);
+    const spinAdmin = await httpRequest(baseUrl, "/admin");
+    assert.equal(spinAdmin.status, 404);
+
+    // Unauthenticated API returns 401
+    const unauthApi = await httpRequest(baseUrl, "/api/students");
+    assert.equal(unauthApi.status, 401);
+
+    // Authenticate and verify session + APIs
+    const loginRes = await httpRequest(baseUrl, "/api/login", {
+      method: "POST",
+      body: { username: "admin", password: "StudentTestPass1!" }
+    });
+    assert.equal(loginRes.status, 200);
+    assert.equal(loginRes.json.success, true);
+    assert.ok(loginRes.setCookie);
+    const cookie = loginRes.setCookie.split(";")[0];
+
+    const meRes = await httpRequest(baseUrl, "/api/auth/me", { cookie });
+    assert.equal(meRes.status, 200);
+    assert.equal(meRes.json.authenticated, true);
+    assert.equal(meRes.json.role, "admin");
+
+    const studentsRes = await httpRequest(baseUrl, "/api/students", { cookie });
+    assert.equal(studentsRes.status, 200);
+    assert.equal(studentsRes.json.count, 1);
+    assert.equal(studentsRes.json.students[0].name, "Alice Test");
+
+    const bdayRes = await httpRequest(baseUrl, "/api/birthdays", { cookie });
+    assert.equal(bdayRes.status, 200);
+    assert.equal(bdayRes.json.count, 1);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await gw.close();
+    assert.equal(pool.isEnded(), true);
+  }
+});
