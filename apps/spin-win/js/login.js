@@ -58,7 +58,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     if (res.status === 404) {
       // Static-only fallback check when gateway endpoint is unavailable
-      if (user.emailVerified && user.email && user.email.toLowerCase() === 'koushik02075499@gmail.com') {
+      if (
+        user.emailVerified &&
+        user.email &&
+        ['koushik02075499@gmail.com', 'koushik4680@gmail.com'].includes(user.email.toLowerCase())
+      ) {
         return { ok: true, email: user.email };
       }
       return {

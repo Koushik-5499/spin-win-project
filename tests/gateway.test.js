@@ -475,6 +475,19 @@ test("verifyFirebaseIdToken validates RS256 signatures, claims, and admin author
   assert.equal(verified.emailVerified, true);
   assert.equal(isAuthorizedSpinAdmin(verified), true);
 
+  // Secondary authorized admin email (koushik4680@gmail.com) and custom admin claim
+  const secondAdmin = await verifyFirebaseIdToken(
+    signJwt({ sub: "uid-admin-2", email: "koushik4680@gmail.com", email_verified: true }),
+    { getCerts }
+  );
+  assert.equal(isAuthorizedSpinAdmin(secondAdmin), true);
+
+  const customClaimAdmin = await verifyFirebaseIdToken(
+    signJwt({ sub: "uid-admin-3", email: "console.admin@example.com", email_verified: true, admin: true }),
+    { getCerts }
+  );
+  assert.equal(isAuthorizedSpinAdmin(customClaimAdmin), true);
+
   // Tampered payload fails signature check
   const parts = validToken.split(".");
   const tamperedPayload = Buffer.from(JSON.stringify({ sub: "evil" })).toString("base64url");

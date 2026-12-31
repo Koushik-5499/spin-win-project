@@ -1,7 +1,10 @@
 const crypto = require("crypto");
 
 const DEFAULT_FIREBASE_PROJECT_ID = "spin-win-project";
-const DEFAULT_ADMIN_EMAILS = ["koushik02075499@gmail.com"];
+const DEFAULT_ADMIN_EMAILS = [
+  "koushik02075499@gmail.com",
+  "koushik4680@gmail.com"
+];
 const GOOGLE_CERTS_URL =
   "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
 

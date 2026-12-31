@@ -72,12 +72,18 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    // Strictly restrict administrative privileges to the single verified bootstrap admin.
-    // Ordinary authenticated users (other Google accounts or email/password registrations) are denied.
+    // Strictly restrict administrative privileges to verified authorized admins
+    // (explicit bootstrap emails or trusted custom claim `admin == true`).
     function isAdmin() {
       return isAuthenticated() &&
         request.auth.token.email_verified == true &&
-        request.auth.token.email == 'koushik02075499@gmail.com';
+        (
+          ('admin' in request.auth.token && request.auth.token.admin == true) ||
+          request.auth.token.email in [
+            'koushik02075499@gmail.com',
+            'koushik4680@gmail.com'
+          ]
+        );
     }
 
     function hasRequiredFields(data, fields) {
