@@ -60,6 +60,24 @@
   display: flex;
   align-items: center;
   gap: 0.85rem;
+  flex-wrap: wrap;
+}
+
+.btn-switch-c29 {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  background: linear-gradient(135deg, rgba(0, 245, 212, 0.16), rgba(59, 130, 246, 0.22));
+  border: 1px solid rgba(0, 245, 212, 0.45);
+  color: #a5f3fc;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.btn-switch-c29:hover {
+  background: linear-gradient(135deg, rgba(0, 245, 212, 0.28), rgba(59, 130, 246, 0.34));
+  border-color: rgba(0, 245, 212, 0.8);
+  color: #ffffff;
 }
 
 .admin-email-tag {

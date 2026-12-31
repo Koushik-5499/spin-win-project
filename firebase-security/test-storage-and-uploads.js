@@ -348,8 +348,7 @@ test("Real uploads.js + firebase-config.js pipeline rejects Base64 fallback, han
     export function getAuth() { return {}; }
     export function signInWithEmailAndPassword() {}
     export function createUserWithEmailAndPassword() {}
-    export function signInWithPopup() {}
-    export class GoogleAuthProvider {}
+    export function sendEmailVerification() {}
     export function signOut() {}
     export function onAuthStateChanged() {}
     export const browserLocalPersistence = {};

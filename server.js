@@ -1,6 +1,9 @@
 require("dotenv").config({ quiet: true });
+const crypto = require("crypto");
 const express = require("express");
+const session = require("express-session");
 const path = require("path");
+const { verifyFirebaseIdToken, isAuthorizedSpinAdmin } = require("./gateway/firebase-auth");
 
 const SPIN_HEADERS = {
   "X-Content-Type-Options": "nosniff",
@@ -18,6 +21,16 @@ const BLOCKED_SPIN_INTERNAL_PATHS = new Set([
   "/readme.md"
 ]);
 
+const SPIN_ADMIN_ASSET_PATHS = new Set([
+  "/css/style.css",
+  "/css/dashboard.css",
+  "/js/firebase-config.js",
+  "/js/access-gate.js",
+  "/js/uploads.js",
+  "/js/login.js",
+  "/js/dashboard.js"
+]);
+
 /**
  * Resolve and validate APP_MODE.
  * Missing or empty defaults to "spin". Any value other than "spin" or "student" fails fast.
@@ -33,6 +46,12 @@ function resolveAppMode(rawMode) {
   throw new Error(`Invalid APP_MODE "${String(rawMode).trim()}". Expected "spin" or "student".`);
 }
 
+function hasStudentEnvConfig(env) {
+  return ["DATABASE_URL", "SESSION_SECRET", "PASSWORD_ENCRYPTION_KEY"].every(
+    (name) => env[name] && String(env[name]).trim() !== ""
+  );
+}
+
 /**
  * Validate required C29 production environment variables without exposing their values.
  */
@@ -44,36 +63,92 @@ function validateStudentEnv(env) {
   }
 }
 
+function applySpinHeaders(res) {
+  for (const [header, value] of Object.entries(SPIN_HEADERS)) {
+    res.setHeader(header, value);
+  }
+}
+
+function ensureCsrfToken(req) {
+  if (!req.session) return null;
+  if (!req.session.csrfToken) {
+    req.session.csrfToken = crypto.randomBytes(32).toString("hex");
+  }
+  return req.session.csrfToken;
+}
+
+function timingSafeMatch(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length || bufA.length === 0) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function isValidSameOrigin(req) {
+  const origin = req.get("origin");
+  const host = req.get("host");
+  if (!origin || !host) return true;
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false;
+  }
+}
+
+function verifyCsrf(req) {
+  if (!req.session || !req.session.csrfToken) return false;
+  if (!isValidSameOrigin(req)) return false;
+  const provided = req.get("x-csrf-token") || (req.body && req.body._csrf) || "";
+  return timingSafeMatch(String(provided), req.session.csrfToken);
+}
+
+function saveSessionAsync(req) {
+  return new Promise((resolve, reject) => {
+    if (!req.session) return resolve();
+    req.session.save((err) => (err ? reject(err) : resolve()));
+  });
+}
+
 /**
  * Build the Spin & Win static Express router without loading C29 or PostgreSQL.
  */
-function configureSpinMode(gatewayApp, spinDirectory) {
-  gatewayApp.use((req, res, next) => {
-    for (const [header, value] of Object.entries(SPIN_HEADERS)) {
-      res.setHeader(header, value);
-    }
+function buildSpinRouter(spinDirectory, options = {}) {
+  const router = express.Router();
+  const requireServerAdminSession = Boolean(options.requireServerAdminSession);
+
+  router.use((req, res, next) => {
+    applySpinHeaders(res);
     next();
   });
 
   // Never let /api/* fall through to static files in Spin mode.
-  gatewayApp.use("/api", (req, res) => {
+  router.use("/api", (req, res) => {
     res.status(404).json({ error: "Not found" });
   });
 
   // Block internal config, rules, and repository documentation files.
-  gatewayApp.use((req, res, next) => {
+  router.use((req, res, next) => {
     if (BLOCKED_SPIN_INTERNAL_PATHS.has(req.path.toLowerCase())) {
       return res.status(404).json({ error: "Not found" });
     }
     next();
   });
 
-  // Replicate Vercel rewrite: /admin -> /login (login.html)
-  gatewayApp.get(["/admin", "/admin/"], (req, res) => {
+  // Replicate Vercel rewrite: /admin -> login.html
+  router.get(["/admin", "/admin/"], (req, res) => {
     res.sendFile(path.join(spinDirectory, "login.html"));
   });
 
-  gatewayApp.use(
+  // Server-side guard for Spin & Win Admin Dashboard when session store is active
+  router.get(["/dashboard", "/dashboard.html"], (req, res, next) => {
+    if (requireServerAdminSession && (!req.session || !req.session.spinAdmin)) {
+      return res.redirect("/admin");
+    }
+    next();
+  });
+
+  router.use(
     express.static(spinDirectory, {
       extensions: ["html"],
       redirect: false,
@@ -81,17 +156,177 @@ function configureSpinMode(gatewayApp, spinDirectory) {
     })
   );
 
-  gatewayApp.use((req, res) => {
+  router.use((req, res) => {
     res.status(404).json({ error: "Not found" });
+  });
+
+  return router;
+}
+
+/**
+ * Mount authenticated server-side gateway & session switching endpoints.
+ */
+function mountGatewayControlRoutes(gatewayApp, { mode, env, verifyToken }) {
+  const jsonParser = express.json({ limit: "32kb" });
+
+  gatewayApp.post("/gateway/spin/session", jsonParser, async (req, res) => {
+    try {
+      const idToken = req.body && req.body.idToken;
+      if (!idToken || typeof idToken !== "string") {
+        return res.status(400).json({ error: "Firebase ID token is required" });
+      }
+
+      const verified = await verifyToken(idToken);
+      if (!verified || !verified.email) {
+        return res.status(401).json({ error: "Invalid Firebase authentication token" });
+      }
+
+      if (!verified.emailVerified) {
+        if (req.session && req.session.spinAdmin) {
+          delete req.session.spinAdmin;
+          await saveSessionAsync(req);
+        }
+        return res.status(403).json({
+          error: "Email verification is required before accessing the Admin Dashboard.",
+          code: "EMAIL_NOT_VERIFIED"
+        });
+      }
+
+      if (!isAuthorizedSpinAdmin(verified, env)) {
+        if (req.session && req.session.spinAdmin) {
+          delete req.session.spinAdmin;
+          await saveSessionAsync(req);
+        }
+        return res.status(403).json({
+          error: "Access denied. This account is not authorized as an administrator.",
+          code: "NOT_AUTHORIZED_ADMIN"
+        });
+      }
+
+      req.session.spinAdmin = {
+        uid: verified.uid,
+        email: verified.email,
+        verifiedAt: Date.now()
+      };
+      req.session.activeApp = "spin";
+      const csrfToken = ensureCsrfToken(req);
+      await saveSessionAsync(req);
+
+      return res.status(200).json({
+        authenticated: true,
+        email: verified.email,
+        csrfToken,
+        activeApp: req.session.activeApp
+      });
+    } catch (err) {
+      return res.status(401).json({ error: err.message || "Authentication failed" });
+    }
+  });
+
+  gatewayApp.get("/gateway/spin/me", (req, res) => {
+    if (!req.session || !req.session.spinAdmin) {
+      return res.status(401).json({ authenticated: false });
+    }
+    const csrfToken = ensureCsrfToken(req);
+    return res.status(200).json({
+      authenticated: true,
+      email: req.session.spinAdmin.email,
+      csrfToken,
+      activeApp: req.session.activeApp || mode
+    });
+  });
+
+  gatewayApp.post("/gateway/spin/logout", jsonParser, async (req, res) => {
+    if (!req.session || !req.session.spinAdmin) {
+      return res.status(200).json({ success: true });
+    }
+    if (!verifyCsrf(req)) {
+      return res.status(403).json({ error: "Invalid CSRF token" });
+    }
+    delete req.session.spinAdmin;
+    if (!req.session.userId) {
+      req.session.activeApp = mode;
+    }
+    await saveSessionAsync(req);
+    return res.status(200).json({ success: true });
+  });
+
+  gatewayApp.get("/gateway/session-info", (req, res) => {
+    const hasSpinAdmin = Boolean(req.session && req.session.spinAdmin);
+    const c29Authenticated = Boolean(req.session && req.session.userId);
+    if (!hasSpinAdmin && !c29Authenticated) {
+      return res.status(401).json({ authenticated: false });
+    }
+    const csrfToken = ensureCsrfToken(req);
+    return res.status(200).json({
+      authenticated: true,
+      hasSpinAdmin,
+      spinAdminEmail: hasSpinAdmin ? req.session.spinAdmin.email : null,
+      c29Authenticated,
+      c29Role: c29Authenticated ? req.session.role || "user" : null,
+      activeApp: (req.session && req.session.activeApp) || mode,
+      csrfToken
+    });
+  });
+
+  gatewayApp.post("/gateway/switch/student", jsonParser, async (req, res) => {
+    if (!req.session || (!req.session.spinAdmin && !req.session.userId)) {
+      return res.status(401).json({ error: "Authentication required" });
+    }
+    if (!req.session.spinAdmin) {
+      return res.status(403).json({ error: "Forbidden: Spin & Win administrator authentication required" });
+    }
+    if (!verifyCsrf(req)) {
+      return res.status(403).json({ error: "Invalid CSRF token" });
+    }
+
+    req.session.activeApp = "student";
+    await saveSessionAsync(req);
+    return res.status(200).json({
+      success: true,
+      activeApp: "student",
+      redirectUrl: req.session.userId ? "/" : "/login.html"
+    });
+  });
+
+  gatewayApp.post("/gateway/switch/spin", jsonParser, async (req, res) => {
+    const hasSpinAdmin = Boolean(req.session && req.session.spinAdmin);
+    const isC29Admin = Boolean(req.session && req.session.userId && req.session.role === "admin");
+
+    if (!req.session || (!hasSpinAdmin && !req.session.userId)) {
+      return res.status(401).json({ error: "Authentication required" });
+    }
+    if (!hasSpinAdmin && !isC29Admin) {
+      return res.status(403).json({ error: "Forbidden: administrator privileges required" });
+    }
+    if (!verifyCsrf(req)) {
+      return res.status(403).json({ error: "Invalid CSRF token" });
+    }
+
+    req.session.activeApp = "spin";
+    await saveSessionAsync(req);
+    return res.status(200).json({
+      success: true,
+      activeApp: "spin",
+      redirectUrl: hasSpinAdmin ? "/dashboard.html" : "/admin"
+    });
   });
 }
 
 /**
- * Create and initialize the unified two-mode Express gateway.
+ * Create and initialize the unified Express gateway.
+ * When C29 DB env vars (or options.pool) are present, both Spin & Win and C29 are
+ * mounted simultaneously with server-side session routing and CSRF-protected switching.
  */
 async function createGateway(options = {}) {
   const env = options.env || process.env;
   const mode = resolveAppMode(options.mode !== undefined ? options.mode : env.APP_MODE);
+  const spinDirectory = options.spinDirectory || path.join(__dirname, "apps", "spin-win");
+  const hasStudentConfig = Boolean(options.pool || hasStudentEnvConfig(env));
+
+  if (mode === "student" && !hasStudentConfig) {
+    validateStudentEnv(env);
+  }
 
   const gatewayApp = express();
   gatewayApp.set("trust proxy", 1);
@@ -101,9 +336,9 @@ async function createGateway(options = {}) {
     res.status(200).json({ status: "ok", mode });
   });
 
-  if (mode === "spin") {
-    const spinDirectory = options.spinDirectory || path.join(__dirname, "apps", "spin-win");
-    configureSpinMode(gatewayApp, spinDirectory);
+  // Spin-only standalone mode (when no C29 DB environment is configured)
+  if (!hasStudentConfig) {
+    gatewayApp.use(buildSpinRouter(spinDirectory, { requireServerAdminSession: false }));
     return {
       app: gatewayApp,
       mode,
@@ -111,7 +346,12 @@ async function createGateway(options = {}) {
     };
   }
 
-  validateStudentEnv(env);
+  if (mode === "student" || !options.pool) {
+    validateStudentEnv(env);
+  }
+
+  const sessionSecret = options.sessionSecret || env.SESSION_SECRET;
+  const encryptionKey = options.encryptionKey || env.PASSWORD_ENCRYPTION_KEY;
 
   const { createApp, ensureSchema } = require("./apps/student-database/backend/server");
   let pool = options.pool;
@@ -139,15 +379,86 @@ async function createGateway(options = {}) {
     throw err;
   }
 
+  const pgSession = require("connect-pg-simple")(session);
+  const sessionStore =
+    options.sessionStore ||
+    new pgSession({
+      pool,
+      tableName: "session"
+    });
+
+  const sessionMiddleware = session({
+    store: sessionStore,
+    secret: sessionSecret,
+    resave: false,
+    saveUninitialized: false,
+    cookie: {
+      secure: env.NODE_ENV === "production",
+      httpOnly: true,
+      sameSite: "lax",
+      maxAge: 24 * 60 * 60 * 1000
+    }
+  });
+
   const studentApp = createApp({
     pool,
-    sessionSecret: env.SESSION_SECRET,
-    encryptionKey: env.PASSWORD_ENCRYPTION_KEY,
-    sessionStore: options.sessionStore,
+    sessionSecret,
+    encryptionKey,
+    sessionStore,
     getToday: options.getToday
   });
 
-  gatewayApp.use(studentApp);
+  const spinRouter = buildSpinRouter(spinDirectory, { requireServerAdminSession: true });
+  const verifyToken =
+    options.verifyFirebaseToken ||
+    ((idToken) =>
+      verifyFirebaseIdToken(idToken, {
+        projectId: env.FIREBASE_PROJECT_ID
+      }));
+
+  // 1. Shared session middleware (used by gateway controls and reused by C29)
+  gatewayApp.use(sessionMiddleware);
+
+  // 2. Gateway authentication & application switching endpoints
+  mountGatewayControlRoutes(gatewayApp, { mode, env, verifyToken });
+
+  // 3. Spin & Win Admin entrypoints and guarded dashboard (always reachable by authorized admins)
+  gatewayApp.get(["/admin", "/admin/"], (req, res) => {
+    applySpinHeaders(res);
+    return res.sendFile(path.join(spinDirectory, "login.html"));
+  });
+
+  gatewayApp.get(["/dashboard", "/dashboard.html"], (req, res) => {
+    applySpinHeaders(res);
+    if (!req.session || !req.session.spinAdmin) {
+      return res.redirect("/admin");
+    }
+    return res.sendFile(path.join(spinDirectory, "dashboard.html"));
+  });
+
+  gatewayApp.get(Array.from(SPIN_ADMIN_ASSET_PATHS), (req, res, next) => {
+    applySpinHeaders(res);
+    return res.sendFile(path.join(spinDirectory, req.path.slice(1)), (err) => {
+      if (err) next();
+    });
+  });
+
+  gatewayApp.use("/assets", (req, res, next) => {
+    applySpinHeaders(res);
+    return express.static(path.join(spinDirectory, "assets"), { dotfiles: "ignore" })(req, res, next);
+  });
+
+  // 4. Session-based application routing between Spin & Win and C29 Student Database
+  gatewayApp.use((req, res, next) => {
+    const activeApp = (req.session && req.session.activeApp) || mode;
+    if (activeApp === "student") {
+      if (req.path === "/login") {
+        return res.redirect("/login.html");
+      }
+      return studentApp(req, res, next);
+    }
+    return spinRouter(req, res, next);
+  });
 
   const rotationIntervalMs = options.rotationIntervalMs ?? 10 * 60 * 1000;
   const rotationTimer = setInterval(async () => {
@@ -231,4 +542,3 @@ module.exports = {
   createGateway,
   startServer
 };
-

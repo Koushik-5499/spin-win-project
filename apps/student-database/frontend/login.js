@@ -48,3 +48,38 @@ loginForm.addEventListener("submit", async (e) => {
     loginBtn.textContent = "Login";
   }
 });
+
+(async function initBackToSpinControl() {
+  const backBtn = document.getElementById("backToSpinBtn");
+  if (!backBtn) return;
+  try {
+    const res = await fetch("/gateway/session-info");
+    if (!res.ok) return;
+    const info = await res.json();
+    if (!info.hasSpinAdmin) return;
+    backBtn.style.display = "block";
+    backBtn.addEventListener("click", async () => {
+      backBtn.disabled = true;
+      try {
+        const swRes = await fetch("/gateway/switch/spin", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": info.csrfToken
+          },
+          body: JSON.stringify({})
+        });
+        const swData = await swRes.json().catch(() => ({}));
+        if (swRes.ok && swData.redirectUrl) {
+          window.location.href = swData.redirectUrl;
+          return;
+        }
+        errorMsg.textContent = swData.error || "Unable to return to Spin & Win Admin.";
+      } catch {
+        errorMsg.textContent = "Network error while returning to Spin & Win Admin.";
+      } finally {
+        backBtn.disabled = false;
+      }
+    });
+  } catch {}
+})();

@@ -1,18 +1,20 @@
 /**
  * Admin Authentication Controller
- * Supports both Google Sign-In & Firebase Email/Password Authentication
+ * Uses Firebase Email/Password Authentication + Server-Side Admin Authorization.
  */
 
-import { 
-  auth, 
-  signInWithEmailAndPassword, 
+import {
+  auth,
+  signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
-  signInWithPopup,
-  GoogleAuthProvider,
-  onAuthStateChanged, 
-  isFirebaseConfigured 
+  sendEmailVerification,
+  signOut,
+  onAuthStateChanged,
+  isFirebaseConfigured
 } from './firebase-config.js';
 import { enforceCompulsoryAccessGate } from './access-gate.js';
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 document.addEventListener('DOMContentLoaded', async () => {
   const gatePromise = enforceCompulsoryAccessGate({ pageName: 'admin-login' });
@@ -20,31 +22,134 @@ document.addEventListener('DOMContentLoaded', async () => {
   const emailInput = document.getElementById('admin-email');
   const passwordInput = document.getElementById('admin-password');
   const errorAlert = document.getElementById('login-error-alert');
-  const submitBtn = document.getElementById('login-submit-btn');
+  const successAlert = document.getElementById('login-success-alert');
+  const signInBtn = document.getElementById('login-submit-btn');
+  const registerBtn = document.getElementById('register-submit-btn');
   const togglePassBtn = document.getElementById('toggle-password-btn');
-  const googleBtn = document.getElementById('google-login-btn');
-  const googleBtnText = document.getElementById('google-btn-text');
-  const toggleModeBtn = document.getElementById('toggle-auth-mode-btn');
-  const authTitle = document.getElementById('auth-title');
-  const authDesc = document.getElementById('auth-desc');
 
-  let isRegisterMode = false;
+  let isAuthActionInProgress = false;
 
-  // Check if admin is already logged in (still requires compulsory camera + location gate)
-  if (auth && isFirebaseConfigured()) {
-    onAuthStateChanged(auth, async (user) => {
-      if (user) {
-        await gatePromise;
-        sessionStorage.setItem('spin_admin_session', 'active');
-        sessionStorage.setItem('spin_admin_email', user.email || 'Admin');
-        window.location.href = 'dashboard.html';
-      }
+  function showError(msg) {
+    if (successAlert) successAlert.style.display = 'none';
+    if (!errorAlert) return;
+    errorAlert.innerText = msg;
+    errorAlert.style.display = 'block';
+  }
+
+  function showSuccess(msg) {
+    if (errorAlert) errorAlert.style.display = 'none';
+    if (!successAlert) return;
+    successAlert.innerText = msg;
+    successAlert.style.display = 'block';
+  }
+
+  function hideMessages() {
+    if (errorAlert) errorAlert.style.display = 'none';
+    if (successAlert) successAlert.style.display = 'none';
+  }
+
+  function setBusy(busy, mode = 'signin') {
+    if (signInBtn) {
+      signInBtn.disabled = busy;
+      signInBtn.innerText = busy && mode === 'signin' ? 'Signing In...' : 'Sign In';
+    }
+    if (registerBtn) {
+      registerBtn.disabled = busy;
+      registerBtn.innerText = busy && mode === 'register' ? 'Creating Account...' : 'Create Account / Register';
+    }
+  }
+
+  function clearAdminSessionStorage() {
+    sessionStorage.removeItem('spin_admin_session');
+    sessionStorage.removeItem('spin_admin_email');
+  }
+
+  async function verifyAdminSessionWithServer(user) {
+    const idToken = await user.getIdToken(true);
+    const res = await fetch('/gateway/spin/session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken })
     });
-  } else {
-    // Check local session
-    if (sessionStorage.getItem('spin_admin_session')) {
-      await gatePromise;
-      window.location.href = 'dashboard.html';
+
+    if (res.status === 404) {
+      // Static-only fallback check when gateway endpoint is unavailable
+      if (user.emailVerified && user.email && user.email.toLowerCase() === 'koushik02075499@gmail.com') {
+        return { ok: true, email: user.email };
+      }
+      return {
+        ok: false,
+        error: 'Access denied. This account is not authorized as an administrator.'
+      };
+    }
+
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.authenticated) {
+      return { ok: true, email: data.email || user.email };
+    }
+    return {
+      ok: false,
+      code: data.code,
+      error: data.error || 'Access denied. This account is not authorized as an administrator.'
+    };
+  }
+
+  async function handleAuthorizedRedirect(user) {
+    await gatePromise;
+    const check = await verifyAdminSessionWithServer(user);
+    if (!check.ok) {
+      if (check.code === 'EMAIL_NOT_VERIFIED') {
+        await sendEmailVerification(user).catch(() => {});
+      }
+      await signOut(auth).catch(() => {});
+      clearAdminSessionStorage();
+      showError(check.error);
+      return false;
+    }
+
+    sessionStorage.setItem('spin_admin_session', 'active');
+    sessionStorage.setItem('spin_admin_email', check.email || user.email || 'Admin');
+    window.location.href = 'dashboard.html';
+    return true;
+  }
+
+  function validateCredentials() {
+    const email = (emailInput?.value || '').trim();
+    const password = passwordInput?.value || '';
+
+    if (!email || !EMAIL_PATTERN.test(email)) {
+      showError('Please enter a valid email address.');
+      emailInput?.focus();
+      return null;
+    }
+    if (!password) {
+      showError('Please enter your password.');
+      passwordInput?.focus();
+      return null;
+    }
+    return { email, password };
+  }
+
+  function formatAuthError(err, mode) {
+    switch (err?.code) {
+      case 'auth/user-not-found':
+      case 'auth/wrong-password':
+      case 'auth/invalid-credential':
+        return 'Invalid email or password.';
+      case 'auth/email-already-in-use':
+        return 'An account with this email already exists. Use Sign In instead.';
+      case 'auth/weak-password':
+        return 'Password must be at least 6 characters long.';
+      case 'auth/invalid-email':
+        return 'Invalid email format. Please provide a valid email address.';
+      case 'auth/too-many-requests':
+        return 'Too many attempts. Please wait a moment and try again.';
+      case 'auth/operation-not-allowed':
+        return 'Email/Password sign-in is not enabled in Firebase Authentication.';
+      default:
+        return mode === 'register'
+          ? (err?.message || 'Registration failed. Please try again.')
+          : (err?.message || 'Authentication failed. Please check your credentials.');
     }
   }
 
@@ -53,167 +158,89 @@ document.addEventListener('DOMContentLoaded', async () => {
     togglePassBtn.addEventListener('click', () => {
       const isPass = passwordInput.getAttribute('type') === 'password';
       passwordInput.setAttribute('type', isPass ? 'text' : 'password');
-      togglePassBtn.innerText = isPass ? '👁️' : '👁️‍🗨️';
+      togglePassBtn.innerText = isPass ? '👁️‍🗨️' : '👁️';
     });
   }
 
-  // Toggle Register vs Sign-in Mode
-  if (toggleModeBtn) {
-    toggleModeBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      hideError();
-      isRegisterMode = !isRegisterMode;
-
-      if (isRegisterMode) {
-        if (authTitle) authTitle.innerText = "Register Admin Account";
-        if (authDesc) authDesc.innerText = "Create your authorized administrator credentials";
-        if (submitBtn) submitBtn.innerText = "Create Admin Account";
-        toggleModeBtn.innerText = "Already have an admin account? Sign In";
-      } else {
-        if (authTitle) authTitle.innerText = "Administrator Portal";
-        if (authDesc) authDesc.innerText = "Sign in with your Firebase administrator credentials";
-        if (submitBtn) submitBtn.innerText = "Sign In to Dashboard";
-        toggleModeBtn.innerText = "Need to register your Admin ID? Click here";
+  // Monitor existing authenticated session (never auto-grants non-admin access)
+  if (auth && isFirebaseConfigured()) {
+    onAuthStateChanged(auth, async (user) => {
+      if (user && !isAuthActionInProgress) {
+        await handleAuthorizedRedirect(user);
       }
     });
+  } else {
+    showError('Firebase Authentication is not configured.');
   }
 
-  // 1. GOOGLE SIGN-IN HANDLER
-  if (googleBtn) {
-    googleBtn.addEventListener('click', async () => {
-      hideError();
-
-      if (!auth || !isFirebaseConfigured()) {
-        showError("Firebase is not fully initialized. Check your credentials.");
-        return;
-      }
-
-      try {
-        googleBtn.disabled = true;
-        if (googleBtnText) googleBtnText.innerText = "Connecting to Google...";
-
-        const provider = new GoogleAuthProvider();
-        provider.setCustomParameters({ prompt: 'select_account' });
-        
-        const userCredential = await signInWithPopup(auth, provider);
-        const user = userCredential.user;
-        console.log("Admin logged in via Google successfully:", user.email);
-
-        sessionStorage.setItem('spin_admin_session', 'active');
-        sessionStorage.setItem('spin_admin_email', user.email);
-        window.location.href = 'dashboard.html';
-
-      } catch (err) {
-        console.error("Google Sign-In Error:", err);
-        if (err.code === 'auth/unauthorized-domain') {
-          showError("Authorized Domain Notice: Please add 'spin-win-project.vercel.app' to Firebase Console -> Authentication -> Settings -> Authorized Domains.");
-        } else if (err.code === 'auth/popup-closed-by-user') {
-          // Closed by user, no error needed
-        } else if (err.code === 'auth/popup-blocked') {
-          showError("The sign-in popup was blocked by your browser. Please allow popups for this site.");
-        } else if (err.code === 'auth/operation-not-allowed') {
-          showError("Google Sign-In is not enabled in Firebase Console. Please enable Google under Authentication -> Sign-in method.");
-        } else {
-          showError(err.message || "Failed to sign in with Google.");
-        }
-      } finally {
-        googleBtn.disabled = false;
-        if (googleBtnText) googleBtnText.innerText = "Continue with Google";
-      }
-    });
-  }
-
-  // 2. EMAIL & PASSWORD SUBMISSION (SIGN-IN & REGISTRATION)
+  // 1. EMAIL & PASSWORD SIGN IN
   if (loginForm) {
     loginForm.addEventListener('submit', async (e) => {
       e.preventDefault();
+      hideMessages();
 
-      let inputVal = (emailInput?.value || '').trim();
-      const password = (passwordInput?.value || '').trim();
-
-      if (!inputVal || !password) {
-        showError("Please enter both administrator email/username and password.");
+      if (!auth || !isFirebaseConfigured()) {
+        showError('Firebase Authentication is not configured.');
         return;
       }
 
-      // If user provided a username without '@', format to valid email domain
-      let email = inputVal;
-      if (!email.includes('@')) {
-        email = `${email.toLowerCase()}@spinwin.com`;
-      }
+      const creds = validateCredentials();
+      if (!creds) return;
 
-      hideError();
-      if (submitBtn) {
-        submitBtn.disabled = true;
-        submitBtn.innerText = isRegisterMode ? "Creating Account..." : "Authenticating...";
-      }
+      isAuthActionInProgress = true;
+      setBusy(true, 'signin');
 
       try {
-        if (auth && isFirebaseConfigured()) {
-          if (isRegisterMode) {
-            // Create New Admin Account
-            const userCredential = await createUserWithEmailAndPassword(auth, email, password);
-            console.log("Admin account created successfully:", userCredential.user.email);
-            sessionStorage.setItem('spin_admin_session', 'active');
-            sessionStorage.setItem('spin_admin_email', userCredential.user.email);
-            window.location.href = 'dashboard.html';
-          } else {
-            // Sign In Existing Admin
-            const userCredential = await signInWithEmailAndPassword(auth, email, password);
-            console.log("Admin logged in successfully:", userCredential.user.email);
-            sessionStorage.setItem('spin_admin_session', 'active');
-            sessionStorage.setItem('spin_admin_email', userCredential.user.email);
-            window.location.href = 'dashboard.html';
-          }
-        } else {
-          // Local Developer / Demo Simulation Fallback
-          if (email.toLowerCase().includes('admin') || email.toLowerCase().includes('demo')) {
-            sessionStorage.setItem('spin_admin_session', 'active');
-            sessionStorage.setItem('spin_admin_email', email);
-            window.location.href = 'dashboard.html';
-          } else {
-            showError("Authentication Error: Firebase keys are unconfigured. To test the dashboard in demo mode, use email containing 'admin' (e.g., admin@spinwin.com).");
-          }
-        }
+        const userCredential = await signInWithEmailAndPassword(auth, creds.email, creds.password);
+        await handleAuthorizedRedirect(userCredential.user);
       } catch (err) {
-        console.error("Firebase Auth Error:", err);
-        let msg = "Invalid email or password.";
-
-        if (err.code === 'auth/user-not-found' || err.code === 'auth/invalid-credential') {
-          msg = "Administrator account not found or invalid credentials. If this is your first time, click 'Need to register your Admin ID' below to create your login.";
-        } else if (err.code === 'auth/wrong-password') {
-          msg = "Incorrect password. Please verify your password.";
-        } else if (err.code === 'auth/email-already-in-use') {
-          msg = "This email is already registered. Please switch to Sign In mode.";
-        } else if (err.code === 'auth/weak-password') {
-          msg = "Password should be at least 6 characters long.";
-        } else if (err.code === 'auth/invalid-email') {
-          msg = "Invalid email format. Please provide a valid email address.";
-        } else if (err.code === 'auth/too-many-requests') {
-          msg = "Access temporarily blocked due to repeated failed login attempts. Try again later.";
-        } else if (err.code === 'auth/operation-not-allowed') {
-          msg = "Email/Password sign-in is not enabled in Firebase Console. Please enable Email/Password under Authentication -> Sign-in method.";
-        } else {
-          msg = err.message || "Failed to authenticate. Please verify your credentials.";
-        }
-        showError(msg);
+        console.error('Firebase Auth Sign-In Error:', err?.code || err?.message);
+        showError(formatAuthError(err, 'signin'));
       } finally {
-        if (submitBtn) {
-          submitBtn.disabled = false;
-          submitBtn.innerText = isRegisterMode ? "Create Admin Account" : "Sign In to Dashboard";
-        }
+        isAuthActionInProgress = false;
+        setBusy(false);
       }
     });
   }
 
-  function showError(msg) {
-    if (!errorAlert) return;
-    errorAlert.innerText = msg;
-    errorAlert.style.display = 'block';
-  }
+  // 2. CREATE ACCOUNT / REGISTER (Creates Firebase Auth user ONLY; never grants admin)
+  if (registerBtn) {
+    registerBtn.addEventListener('click', async () => {
+      hideMessages();
 
-  function hideError() {
-    if (!errorAlert) return;
-    errorAlert.style.display = 'none';
+      if (!auth || !isFirebaseConfigured()) {
+        showError('Firebase Authentication is not configured.');
+        return;
+      }
+
+      const creds = validateCredentials();
+      if (!creds) return;
+
+      if (creds.password.length < 6) {
+        showError('Password must be at least 6 characters long to create an account.');
+        passwordInput?.focus();
+        return;
+      }
+
+      isAuthActionInProgress = true;
+      setBusy(true, 'register');
+
+      try {
+        const userCredential = await createUserWithEmailAndPassword(auth, creds.email, creds.password);
+        await sendEmailVerification(userCredential.user).catch(() => {});
+        await signOut(auth).catch(() => {});
+        clearAdminSessionStorage();
+        if (passwordInput) passwordInput.value = '';
+        showSuccess(
+          `Account created for ${creds.email}. Administrator authorization is required before you can access the Admin Dashboard.`
+        );
+      } catch (err) {
+        console.error('Firebase Auth Registration Error:', err?.code || err?.message);
+        showError(formatAuthError(err, 'register'));
+      } finally {
+        isAuthActionInProgress = false;
+        setBusy(false);
+      }
+    });
   }
 });

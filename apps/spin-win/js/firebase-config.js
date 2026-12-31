@@ -23,8 +23,7 @@ import {
   getAuth, 
   signInWithEmailAndPassword, 
   createUserWithEmailAndPassword,
-  signInWithPopup,
-  GoogleAuthProvider,
+  sendEmailVerification,
   signOut, 
   onAuthStateChanged,
   browserLocalPersistence,
@@ -111,8 +110,7 @@ export {
 export { 
   signInWithEmailAndPassword, 
   createUserWithEmailAndPassword,
-  signInWithPopup,
-  GoogleAuthProvider,
+  sendEmailVerification,
   signOut, 
   onAuthStateChanged 
 };

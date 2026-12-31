@@ -34,6 +34,7 @@ let activePrizeFilter = 'ALL';
 let leafletMap = null;
 let leafletMarkersGroup = null;
 let realTimeListenersInitialized = false;
+let gatewayCsrfToken = null;
 
 document.addEventListener('DOMContentLoaded', async () => {
   // 1. Auth Guard & Initialization
@@ -51,78 +52,148 @@ document.addEventListener('DOMContentLoaded', async () => {
     logoutBtn.addEventListener('click', handleLogout);
   }
 
-  // 5. Setup Manual Refresh
+  // 5. Setup Switch to C29 Database Button
+  const switchC29Btn = document.getElementById('switch-c29-btn');
+  if (switchC29Btn) {
+    switchC29Btn.addEventListener('click', handleSwitchToC29);
+  }
+
+  // 6. Setup Manual Refresh
   const refreshBtn = document.getElementById('dash-refresh-btn');
   if (refreshBtn) {
     refreshBtn.addEventListener('click', loadAllDashboardData);
   }
 
-  // 6. Setup CSV Export Button
+  // 7. Setup CSV Export Button
   const exportBtn = document.getElementById('export-csv-btn');
   if (exportBtn) {
     exportBtn.addEventListener('click', exportActiveTabToCSV);
   }
 
-  // 7. Setup Guide Visibility
+  // 8. Setup Guide Visibility
   checkSetupStatus();
 });
 
 // ============================================================================
 // 1. AUTHENTICATION & SECURITY GUARD
 // ============================================================================
+async function syncGatewayAdminSession(user) {
+  let meRes = await fetch('/gateway/spin/me');
+  if (meRes.status === 404) {
+    return { ok: true, csrfToken: null, staticOnly: true };
+  }
+  if (meRes.ok) {
+    const meData = await meRes.json().catch(() => ({}));
+    return { ok: true, csrfToken: meData.csrfToken || null };
+  }
+
+  const idToken = await user.getIdToken(true);
+  const sessRes = await fetch('/gateway/spin/session', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ idToken })
+  });
+  if (sessRes.ok) {
+    const sessData = await sessRes.json().catch(() => ({}));
+    return { ok: true, csrfToken: sessData.csrfToken || null };
+  }
+  return { ok: false };
+}
+
 function checkAuthAndInit() {
-  const adminEmail = sessionStorage.getItem('spin_admin_email');
-  const adminSession = sessionStorage.getItem('spin_admin_session');
+  if (!auth || !isFirebaseConfigured()) {
+    console.error('🔒 [Security] Firebase Authentication is not configured.');
+    window.location.href = 'login.html';
+    return;
+  }
 
-  if (auth && isFirebaseConfigured()) {
-    onAuthStateChanged(auth, async (user) => {
-      if (!user) {
-        console.warn("🔒 [Security] Unauthorized visitor access blocked. Admin sign-in required.");
-        sessionStorage.removeItem('spin_admin_session');
-        sessionStorage.removeItem('spin_admin_email');
-        window.location.href = 'login.html';
-        return;
-      }
-
-      sessionStorage.setItem('spin_admin_session', 'active');
-      sessionStorage.setItem('spin_admin_email', user.email || 'Administrator');
-
-      const userEmailEl = document.getElementById('admin-display-email');
-      if (userEmailEl) {
-        userEmailEl.innerText = user.email || 'Administrator';
-      }
-
-      await enforceCompulsoryAccessGate({ pageName: 'admin-dashboard' });
-
-      // Initial data load and real-time synchronization
-      loadAllDashboardData();
-      setupRealtimeListeners();
-    });
-  } else {
-    // Local / Simulation Mode
-    if (!adminSession) {
+  onAuthStateChanged(auth, async (user) => {
+    if (!user) {
+      console.warn('🔒 [Security] Unauthorized visitor access blocked. Admin sign-in required.');
+      sessionStorage.removeItem('spin_admin_session');
+      sessionStorage.removeItem('spin_admin_email');
       window.location.href = 'login.html';
-    } else {
-      const userEmailEl = document.getElementById('admin-display-email');
-      if (userEmailEl) {
-        userEmailEl.innerText = `${adminEmail || 'admin@spinwin.local'} (Simulation)`;
-      }
-      enforceCompulsoryAccessGate({ pageName: 'admin-dashboard' }).then(() => {
-        loadAllDashboardData();
-        setupRealtimeListeners();
-      });
+      return;
     }
+
+    const gatewayCheck = await syncGatewayAdminSession(user).catch(() => ({ ok: false }));
+    if (!gatewayCheck.ok) {
+      console.warn('🔒 [Security] Server-side administrator verification failed.');
+      await signOut(auth).catch(() => {});
+      sessionStorage.removeItem('spin_admin_session');
+      sessionStorage.removeItem('spin_admin_email');
+      window.location.href = 'login.html';
+      return;
+    }
+
+    gatewayCsrfToken = gatewayCheck.csrfToken;
+    sessionStorage.setItem('spin_admin_session', 'active');
+    sessionStorage.setItem('spin_admin_email', user.email || 'Administrator');
+
+    const userEmailEl = document.getElementById('admin-display-email');
+    if (userEmailEl) {
+      userEmailEl.innerText = user.email || 'Administrator';
+    }
+
+    await enforceCompulsoryAccessGate({ pageName: 'admin-dashboard' });
+
+    const switchC29Btn = document.getElementById('switch-c29-btn');
+    if (switchC29Btn && gatewayCsrfToken) {
+      switchC29Btn.style.display = 'inline-flex';
+    }
+
+    // Initial data load and real-time synchronization
+    loadAllDashboardData();
+    setupRealtimeListeners();
+  });
+}
+
+async function handleSwitchToC29() {
+  const switchBtn = document.getElementById('switch-c29-btn');
+  if (!gatewayCsrfToken) return;
+
+  if (switchBtn) switchBtn.disabled = true;
+  try {
+    const res = await fetch('/gateway/switch/student', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-CSRF-Token': gatewayCsrfToken
+      },
+      body: JSON.stringify({})
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.redirectUrl) {
+      window.location.href = data.redirectUrl;
+      return;
+    }
+    alert(data.error || 'Unable to switch to C29 Student Database.');
+  } catch (err) {
+    alert('Network error while switching to C29 Student Database.');
+  } finally {
+    if (switchBtn) switchBtn.disabled = false;
   }
 }
 
 async function handleLogout() {
+  if (gatewayCsrfToken) {
+    await fetch('/gateway/spin/logout', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-CSRF-Token': gatewayCsrfToken
+      },
+      body: JSON.stringify({})
+    }).catch(() => {});
+  }
   if (auth && isFirebaseConfigured()) {
     try {
       await signOut(auth);
     } catch (e) {
-      console.warn("Sign out error:", e);
+      console.warn('Sign out error:', e);
     }
   }
+  gatewayCsrfToken = null;
   sessionStorage.removeItem('spin_admin_session');
   sessionStorage.removeItem('spin_admin_email');
   window.location.href = 'login.html';

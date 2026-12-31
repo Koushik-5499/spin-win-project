@@ -1,5 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
@@ -9,6 +10,7 @@ const session = require("express-session");
 const bcrypt = require("bcryptjs");
 
 const { resolveAppMode, validateStudentEnv, createGateway } = require("../server");
+const { verifyFirebaseIdToken, isAuthorizedSpinAdmin } = require("../gateway/firebase-auth");
 
 const ROOT_DIR = path.resolve(__dirname, "..");
 
@@ -141,12 +143,14 @@ function createTestPgPool() {
 }
 
 async function httpRequest(baseUrl, targetPath, options = {}) {
+  const headers = {
+    ...(options.body ? { "Content-Type": "application/json" } : {}),
+    ...(options.cookie ? { Cookie: options.cookie } : {}),
+    ...(options.headers || {})
+  };
   const res = await fetch(`${baseUrl}${targetPath}`, {
     method: options.method || "GET",
-    headers: {
-      ...(options.body ? { "Content-Type": "application/json" } : {}),
-      ...(options.cookie ? { Cookie: options.cookie } : {})
-    },
+    headers,
     body: options.body ? JSON.stringify(options.body) : undefined,
     redirect: options.redirect || "manual"
   });
@@ -392,11 +396,15 @@ test("Student mode mounts C29 with sessions, APIs, mode isolation, and graceful 
     const styleRes = await httpRequest(baseUrl, "/style.css");
     assert.equal(styleRes.status, 200);
 
-    // Spin & Win routes must NOT leak in student mode
+    // Spin & Win wheel script must NOT leak in student mode; /admin always opens Spin admin login
     const spinJs = await httpRequest(baseUrl, "/js/spin.js");
     assert.equal(spinJs.status, 404);
     const spinAdmin = await httpRequest(baseUrl, "/admin");
-    assert.equal(spinAdmin.status, 404);
+    assert.equal(spinAdmin.status, 200);
+    assert.match(spinAdmin.text, /Administrator Portal/);
+    const dashUnauth = await httpRequest(baseUrl, "/dashboard.html");
+    assert.equal(dashUnauth.status, 302);
+    assert.equal(dashUnauth.headers.get("location"), "/admin");
 
     // Unauthenticated API returns 401
     const unauthApi = await httpRequest(baseUrl, "/api/students");
@@ -430,4 +438,312 @@ test("Student mode mounts C29 with sessions, APIs, mode isolation, and graceful 
     await gw.close();
     assert.equal(pool.isEnded(), true);
   }
+});
+
+test("verifyFirebaseIdToken validates RS256 signatures, claims, and admin authorization", async () => {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const certPem = publicKey.export({ type: "spki", format: "pem" });
+  const kid = "test-kid-1";
+
+  function signJwt(payloadOverrides = {}, headerOverrides = {}) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const header = { alg: "RS256", typ: "JWT", kid, ...headerOverrides };
+    const payload = {
+      iss: "https://securetoken.google.com/spin-win-project",
+      aud: "spin-win-project",
+      auth_time: nowSec - 10,
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+      sub: "uid-admin-1",
+      email: "koushik02075499@gmail.com",
+      email_verified: true,
+      ...payloadOverrides
+    };
+    const enc = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
+    const body = `${enc(header)}.${enc(payload)}`;
+    const signer = crypto.createSign("RSA-SHA256");
+    signer.update(body);
+    signer.end();
+    return `${body}.${signer.sign(privateKey).toString("base64url")}`;
+  }
+
+  const getCerts = async () => ({ [kid]: certPem });
+
+  const validToken = signJwt();
+  const verified = await verifyFirebaseIdToken(validToken, { getCerts });
+  assert.equal(verified.email, "koushik02075499@gmail.com");
+  assert.equal(verified.emailVerified, true);
+  assert.equal(isAuthorizedSpinAdmin(verified), true);
+
+  // Tampered payload fails signature check
+  const parts = validToken.split(".");
+  const tamperedPayload = Buffer.from(JSON.stringify({ sub: "evil" })).toString("base64url");
+  await assert.rejects(
+    () => verifyFirebaseIdToken(`${parts[0]}.${tamperedPayload}.${parts[2]}`, { getCerts }),
+    /signature/
+  );
+
+  // Expired token fails
+  await assert.rejects(
+    () => verifyFirebaseIdToken(signJwt({ exp: Math.floor(Date.now() / 1000) - 10 }), { getCerts }),
+    /expired/
+  );
+
+  // Unverified admin email fails authorization
+  const unverifiedAdmin = await verifyFirebaseIdToken(signJwt({ email_verified: false }), { getCerts });
+  assert.equal(isAuthorizedSpinAdmin(unverifiedAdmin), false);
+
+  // Ordinary verified user fails authorization
+  const ordinaryUser = await verifyFirebaseIdToken(
+    signJwt({ sub: "uid-user-2", email: "student.user@gmail.com", email_verified: true }),
+    { getCerts }
+  );
+  assert.equal(isAuthorizedSpinAdmin(ordinaryUser), false);
+});
+
+test("Simultaneous dual-app session switching, CSRF protection, and student isolation work without APP_MODE changes", async () => {
+  const pool = createTestPgPool();
+  const now = Date.now();
+  const adminHash = bcrypt.hashSync("C29AdminPass1!", 4);
+  const studentHash = bcrypt.hashSync("C29UserPass1!", 4);
+  await pool.query(
+    `INSERT INTO users (username, password_hash, role, password_created_at, password_expires_at, password_version, created_at, updated_at, is_active, session_version)
+     VALUES ($1, $2, 'admin', $3, NULL, 1, $3, $3, 1, 1)`,
+    ["c29admin", adminHash, now]
+  );
+  await pool.query(
+    `INSERT INTO users (username, password_hash, role, password_created_at, password_expires_at, password_version, created_at, updated_at, is_active, session_version)
+     VALUES ($1, $2, 'user', $3, NULL, 1, $3, $3, 1, 1)`,
+    ["student1", studentHash, now]
+  );
+  await pool.query(
+    `INSERT INTO students (name, class, roll_no, reg_no, phone, dob) VALUES ($1, $2, $3, $4, $5, $6)`,
+    ["Bob Integration", "IT-A", "2", "REG002", "9876543211", "15-Aug-2007"]
+  );
+
+  const gw = await createGateway({
+    mode: "spin",
+    env: {
+      APP_MODE: "spin",
+      DATABASE_URL: "postgresql://test:test@localhost:5432/testdb",
+      SESSION_SECRET: "test-session-secret",
+      PASSWORD_ENCRYPTION_KEY: "test-encryption-key"
+    },
+    pool,
+    sessionStore: new session.MemoryStore(),
+    rotationIntervalMs: 600000,
+    verifyFirebaseToken: async (token) => {
+      if (token === "VALID_ADMIN_TOKEN") {
+        return { uid: "spin-admin-1", email: "koushik02075499@gmail.com", emailVerified: true, claims: {} };
+      }
+      if (token === "UNVERIFIED_ADMIN_TOKEN") {
+        return { uid: "spin-admin-2", email: "koushik02075499@gmail.com", emailVerified: false, claims: {} };
+      }
+      if (token === "ORDINARY_USER_TOKEN") {
+        return { uid: "user-99", email: "newuser@gmail.com", emailVerified: true, claims: {} };
+      }
+      throw new Error("Invalid token");
+    }
+  });
+
+  const server = http.createServer(gw.app);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Unauthenticated visitor sees Spin & Win, cannot access dashboard or switch endpoints
+    const publicHome = await httpRequest(baseUrl, "/");
+    assert.equal(publicHome.status, 200);
+    assert.match(publicHome.text, /SPIN & WIN BIG!/);
+    assert.equal((await httpRequest(baseUrl, "/dashboard.html")).status, 302);
+    assert.equal((await httpRequest(baseUrl, "/gateway/spin/me")).status, 401);
+    assert.equal((await httpRequest(baseUrl, "/gateway/session-info")).status, 401);
+    assert.equal((await httpRequest(baseUrl, "/gateway/switch/student", { method: "POST" })).status, 401);
+    assert.equal((await httpRequest(baseUrl, "/gateway/switch/spin", { method: "POST" })).status, 401);
+
+    // 2. Ordinary / newly registered Firebase user is rejected with 403 and gets no admin session
+    const ordinaryLogin = await httpRequest(baseUrl, "/gateway/spin/session", {
+      method: "POST",
+      body: { idToken: "ORDINARY_USER_TOKEN" }
+    });
+    assert.equal(ordinaryLogin.status, 403);
+    const unverifiedLogin = await httpRequest(baseUrl, "/gateway/spin/session", {
+      method: "POST",
+      body: { idToken: "UNVERIFIED_ADMIN_TOKEN" }
+    });
+    assert.equal(unverifiedLogin.status, 403);
+
+    // 3. Authorized Spin Admin logs in -> receives session cookie + CSRF token and can load dashboard.html
+    const adminSessRes = await httpRequest(baseUrl, "/gateway/spin/session", {
+      method: "POST",
+      body: { idToken: "VALID_ADMIN_TOKEN" }
+    });
+    assert.equal(adminSessRes.status, 200);
+    assert.equal(adminSessRes.json.authenticated, true);
+    assert.ok(adminSessRes.json.csrfToken);
+    const adminCookie = adminSessRes.setCookie.split(";")[0];
+    const csrfToken = adminSessRes.json.csrfToken;
+
+    const dashRes = await httpRequest(baseUrl, "/dashboard.html", { cookie: adminCookie });
+    assert.equal(dashRes.status, 200);
+    assert.match(dashRes.text, /id="switch-c29-btn"/);
+    assert.match(dashRes.text, /Switch to C29 Database/);
+
+    // 4. CSRF check blocks switch without valid X-CSRF-Token
+    const noCsrfSwitch = await httpRequest(baseUrl, "/gateway/switch/student", {
+      method: "POST",
+      cookie: adminCookie
+    });
+    assert.equal(noCsrfSwitch.status, 403);
+
+    // 5. Switch to C29 Student Database (session-based, no APP_MODE change)
+    const switchToStudent = await httpRequest(baseUrl, "/gateway/switch/student", {
+      method: "POST",
+      cookie: adminCookie,
+      headers: { "X-CSRF-Token": csrfToken }
+    });
+    assert.equal(switchToStudent.status, 200);
+    assert.equal(switchToStudent.json.redirectUrl, "/login.html");
+
+    // Admin's session now sees C29 login at /login.html and C29 auth redirect at /
+    const c29RootRedirect = await httpRequest(baseUrl, "/", { cookie: adminCookie });
+    assert.equal(c29RootRedirect.status, 302);
+    assert.equal(c29RootRedirect.headers.get("location"), "/login.html");
+
+    const c29LoginPage = await httpRequest(baseUrl, "/login.html", { cookie: adminCookie });
+    assert.equal(c29LoginPage.status, 200);
+    assert.match(c29LoginPage.text, /C29 DIRECTORY/);
+    assert.match(c29LoginPage.text, /id="backToSpinBtn"/);
+
+    // Public visitor (no cookie) STILL sees Spin & Win at / simultaneously!
+    const publicStillSpin = await httpRequest(baseUrl, "/");
+    assert.equal(publicStillSpin.status, 200);
+    assert.match(publicStillSpin.text, /SPIN & WIN BIG!/);
+
+    // 6. Admin logs in as C29 admin and accesses C29 students, then logs out of C29 cleanly
+    const c29LoginPost = await httpRequest(baseUrl, "/api/login", {
+      method: "POST",
+      cookie: adminCookie,
+      body: { username: "c29admin", password: "C29AdminPass1!" }
+    });
+    assert.equal(c29LoginPost.status, 200);
+    assert.equal(c29LoginPost.json.role, "admin");
+
+    const c29Students = await httpRequest(baseUrl, "/api/students", { cookie: adminCookie });
+    assert.equal(c29Students.status, 200);
+    assert.equal(c29Students.json.students[0].name, "Bob Integration");
+
+    // 7. Switch back to Spin & Win Admin repeatedly
+    const switchToSpin = await httpRequest(baseUrl, "/gateway/switch/spin", {
+      method: "POST",
+      cookie: adminCookie,
+      headers: { "X-CSRF-Token": csrfToken }
+    });
+    assert.equal(switchToSpin.status, 200);
+    assert.equal(switchToSpin.json.redirectUrl, "/dashboard.html");
+
+    assert.equal((await httpRequest(baseUrl, "/api/students", { cookie: adminCookie })).status, 404);
+    assert.equal((await httpRequest(baseUrl, "/dashboard.html", { cookie: adminCookie })).status, 200);
+
+    // Switch to C29 again (already authenticated in C29 -> redirects directly to /)
+    const switchAgain = await httpRequest(baseUrl, "/gateway/switch/student", {
+      method: "POST",
+      cookie: adminCookie,
+      headers: { "X-CSRF-Token": csrfToken }
+    });
+    assert.equal(switchAgain.status, 200);
+    assert.equal(switchAgain.json.redirectUrl, "/");
+
+    // Logout from C29 keeps C29 activeApp for login.html while preserving spinAdmin
+    const c29Logout = await httpRequest(baseUrl, "/api/logout", { method: "POST", cookie: adminCookie });
+    assert.equal(c29Logout.status, 200);
+    assert.equal((await httpRequest(baseUrl, "/login.html", { cookie: adminCookie })).status, 200);
+
+    // 8. Ordinary C29 student cannot access Spin & Win admin or switch endpoints
+    // Simulate ordinary student logging into C29 on an independent browser session
+    const gwStudentOnly = await createGateway({
+      mode: "student",
+      env: {
+        APP_MODE: "student",
+        DATABASE_URL: "postgresql://test:test@localhost:5432/testdb",
+        SESSION_SECRET: "test-session-secret",
+        PASSWORD_ENCRYPTION_KEY: "test-encryption-key"
+      },
+      pool,
+      sessionStore: new session.MemoryStore(),
+      rotationIntervalMs: 600000
+    });
+    const srv2 = http.createServer(gwStudentOnly.app);
+    await new Promise((resolve) => srv2.listen(0, "127.0.0.1", resolve));
+    const baseUrl2 = `http://127.0.0.1:${srv2.address().port}`;
+    try {
+      const stuLogin = await httpRequest(baseUrl2, "/api/login", {
+        method: "POST",
+        body: { username: "student1", password: "C29UserPass1!" }
+      });
+      assert.equal(stuLogin.status, 200);
+      const stuCookie = stuLogin.setCookie.split(";")[0];
+
+      const stuInfo = await httpRequest(baseUrl2, "/gateway/session-info", { cookie: stuCookie });
+      assert.equal(stuInfo.status, 200);
+      assert.equal(stuInfo.json.hasSpinAdmin, false);
+      assert.equal(stuInfo.json.c29Role, "user");
+
+      const stuSwitchSpin = await httpRequest(baseUrl2, "/gateway/switch/spin", {
+        method: "POST",
+        cookie: stuCookie,
+        headers: { "X-CSRF-Token": stuInfo.json.csrfToken }
+      });
+      assert.equal(stuSwitchSpin.status, 403);
+
+      const stuSwitchStudent = await httpRequest(baseUrl2, "/gateway/switch/student", {
+        method: "POST",
+        cookie: stuCookie,
+        headers: { "X-CSRF-Token": stuInfo.json.csrfToken }
+      });
+      assert.equal(stuSwitchStudent.status, 403);
+
+      const stuDash = await httpRequest(baseUrl2, "/dashboard.html", { cookie: stuCookie });
+      assert.equal(stuDash.status, 302);
+      assert.equal(stuDash.headers.get("location"), "/admin");
+    } finally {
+      await new Promise((resolve) => srv2.close(resolve));
+      // gwStudentOnly shares pool; close only its timer
+      clearInterval(gwStudentOnly.rotationTimer);
+    }
+
+    // 9. Spin admin logout invalidates Spin dashboard access
+    const spinLogout = await httpRequest(baseUrl, "/gateway/spin/logout", {
+      method: "POST",
+      cookie: adminCookie,
+      headers: { "X-CSRF-Token": csrfToken }
+    });
+    assert.equal(spinLogout.status, 200);
+    assert.equal((await httpRequest(baseUrl, "/dashboard.html", { cookie: adminCookie })).status, 302);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await gw.close();
+  }
+});
+
+test("Spin & Win login page has zero Google login UI/code and preserves Email/Password + Register", () => {
+  const loginHtml = fs.readFileSync(path.join(ROOT_DIR, "apps/spin-win/login.html"), "utf8");
+  const loginJs = fs.readFileSync(path.join(ROOT_DIR, "apps/spin-win/js/login.js"), "utf8");
+  const fbJs = fs.readFileSync(path.join(ROOT_DIR, "apps/spin-win/js/firebase-config.js"), "utf8");
+
+  for (const text of [loginHtml, loginJs, fbJs]) {
+    assert.doesNotMatch(text, /GoogleAuthProvider/);
+    assert.doesNotMatch(text, /signInWithPopup/);
+    assert.doesNotMatch(text, /google-login-btn/);
+    assert.doesNotMatch(text, /Continue with Google/);
+  }
+
+  assert.match(loginHtml, /id="admin-email"/);
+  assert.match(loginHtml, /id="admin-password"/);
+  assert.match(loginHtml, /id="login-submit-btn"/);
+  assert.match(loginHtml, /id="register-submit-btn"/);
+  assert.match(loginHtml, /Create Account \/ Register/);
+  assert.match(loginJs, /signInWithEmailAndPassword/);
+  assert.match(loginJs, /createUserWithEmailAndPassword/);
 });

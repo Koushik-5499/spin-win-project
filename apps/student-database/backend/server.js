@@ -279,9 +279,21 @@ function createApp(options = {}) {
       }
     }
     if (req.session) {
-      req.session.destroy(() => {
-        res.json({ success: true });
-      });
+      if (req.session.activeApp === "student" || req.session.spinAdmin) {
+        delete req.session.userId;
+        delete req.session.username;
+        delete req.session.role;
+        delete req.session.password_version;
+        delete req.session.session_version;
+        req.session.activeApp = "student";
+        req.session.save(() => {
+          res.json({ success: true });
+        });
+      } else {
+        req.session.destroy(() => {
+          res.json({ success: true });
+        });
+      }
     } else {
       res.json({ success: true });
     }
