@@ -975,6 +975,11 @@ test("Login pages contain no visible Firebase text, enforce HandLandmarker occlu
   assert.match(c29CameraJs, /MAX_FIREBASE_DATA_URL_LEN = 26000/);
   assert.match(c29CameraJs, /deleteC29SelfieFromFirebase/);
 
+  const c29LoginJs = fs.readFileSync(path.join(ROOT_DIR, "apps/student-database/frontend/login.js"), "utf8");
+  const c29ScriptJs = fs.readFileSync(path.join(ROOT_DIR, "apps/student-database/frontend/script.js"), "utf8");
+  assert.match(c29LoginJs, /requireContinuousFace:\s*false/);
+  assert.match(c29ScriptJs, /requireContinuousFace:\s*true/);
+
   assert.match(accessGateJs, /HandLandmarker/);
   assert.match(accessGateJs, /HAND_ON_FACE/);
   assert.match(uploadsJs, /MAX_FIRESTORE_FALLBACK_LENGTH = 26000/);

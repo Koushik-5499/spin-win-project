@@ -653,13 +653,21 @@ function createLiveCameraController({
             verified = true;
             latestSelfieDataUrl = fullSnap.dataUrl;
             latestCompactSelfieUrl = compactSnap?.dataUrl || fullSnap.dataUrl;
-            onStatusChange?.('Camera ON • Face Verified', 'granted');
+            if (!requireContinuousFace) {
+              stopStream();
+              onStatusChange?.('Face Captured ✓', 'granted');
+            } else {
+              onStatusChange?.('Camera ON • Face Verified', 'granted');
+            }
             onFaceVerified?.({
               firebaseSelfie: latestSelfieDataUrl,
               compactSelfie: latestCompactSelfieUrl,
               shouldSavePreLogin: !preLoginSaved,
               markPreLoginSaved: () => { preLoginSaved = true; }
             });
+            if (!requireContinuousFace) {
+              return;
+            }
           }
         } else {
           faceFrames = 0;
@@ -690,6 +698,13 @@ function createLiveCameraController({
   }
 
   async function captureNow() {
+    if (!requireContinuousFace && verified && latestSelfieDataUrl) {
+      return {
+        ok: true,
+        firebaseSelfie: latestSelfieDataUrl,
+        compactSelfie: latestCompactSelfieUrl || latestSelfieDataUrl
+      };
+    }
     if (!active || !stream || !verified) {
       return { ok: false, reason: 'Camera face verification is required before this action.' };
     }
@@ -742,7 +757,7 @@ function createLiveCameraController({
     start,
     stop: stopStream,
     captureNow,
-    isVerified: () => verified && active,
+    isVerified: () => verified && (!requireContinuousFace || active),
     getLatest: () => ({
       firebaseSelfie: latestSelfieDataUrl,
       compactSelfie: latestCompactSelfieUrl

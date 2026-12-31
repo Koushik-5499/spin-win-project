@@ -49,7 +49,7 @@ function initLoginCamera() {
 
   camController = window.C29Camera.createLiveCameraController({
     videoEl: camVideo,
-    requireContinuousFace: true,
+    requireContinuousFace: false,
     onStatusChange: (text, state, warningMsg) => {
       updateCamBadge(text, state);
       if (state === "granted") {
@@ -77,6 +77,8 @@ function initLoginCamera() {
       setCredentialsUnlocked(true);
       clearCamWarning();
       if (camRetryBtn) camRetryBtn.style.display = "none";
+      const videoWrap = camVideo?.closest(".cam-video-wrap");
+      if (videoWrap) videoWrap.style.display = "none";
       if (camCapturedImg && camCapturedStrip) {
         camCapturedImg.src = compactSelfie;
         camCapturedStrip.style.display = "flex";
@@ -99,6 +101,8 @@ if (camRetryBtn) {
   camRetryBtn.addEventListener("click", () => {
     clearCamWarning();
     camRetryBtn.style.display = "none";
+    const videoWrap = camVideo?.closest(".cam-video-wrap");
+    if (videoWrap) videoWrap.style.display = "block";
     camController?.start();
   });
 }
