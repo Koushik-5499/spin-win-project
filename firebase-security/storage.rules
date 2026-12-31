@@ -1,0 +1,82 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    // =========================================================================
+    // Helper Functions
+    // =========================================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Restrict administrative privileges strictly to the verified bootstrap admin.
+    function isAdmin() {
+      return isAuthenticated() &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email == 'koushik02075499@gmail.com';
+    }
+
+    function isValidImageType(contentType) {
+      return contentType in [
+        'image/jpeg',
+        'image/png',
+        'image/webp',
+        'image/gif'
+      ];
+    }
+
+    function isValidParticipantId(participantId) {
+      return participantId.matches('^PART-[a-zA-Z0-9_-]{4,100}$');
+    }
+
+    function isValidUploadFileName(fileName) {
+      return fileName.matches('^(selfie|gallery)_[a-zA-Z0-9._-]{1,180}\\.(jpg|jpeg|png|webp|gif|JPG|JPEG|PNG|WEBP|GIF)$');
+    }
+
+    function isValidUploadMetadata(participantId) {
+      return request.resource.metadata != null &&
+        request.resource.metadata.participantId == participantId &&
+        request.resource.metadata.uploadType in ['camera', 'gallery'];
+    }
+
+    // =========================================================================
+    // 1. VISITOR IMAGE UPLOADS
+    // Public visitors may only create new valid image objects at their scoped path
+    // (resource == null prevents overwriting existing objects).
+    // Reads (get & list), updates (overwrites), and deletes are restricted to
+    // the verified administrator to prevent cross-user and ordinary-user access.
+    // =========================================================================
+    match /visitor_uploads/{uploadPath=**} {
+      allow list: if isAdmin();
+    }
+
+    match /visitor_uploads/{participantId}/{fileName} {
+      allow create: if resource == null &&
+        request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size < 5 * 1024 * 1024 &&
+        isValidImageType(request.resource.contentType) &&
+        isValidParticipantId(participantId) &&
+        isValidUploadFileName(fileName) &&
+        isValidUploadMetadata(participantId);
+
+      allow get: if isAdmin();
+      allow update, delete: if isAdmin() && (
+        request.resource == null || (
+          request.resource.size > 0 &&
+          request.resource.size < 5 * 1024 * 1024 &&
+          isValidImageType(request.resource.contentType)
+        )
+      );
+    }
+
+    // =========================================================================
+    // Default Deny for All Other Storage Paths
+    // =========================================================================
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
+

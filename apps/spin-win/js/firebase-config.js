@@ -377,9 +377,16 @@ export async function saveVisitorLocation(locationData) {
  * NEVER SAVES FAKE URL OR EMPTY IMAGE RECORD!
  */
 export async function saveVisitorUpload(uploadData) {
-  const downloadURL = uploadData.downloadURL || uploadData.fileReference;
-  if (!downloadURL || typeof downloadURL !== 'string' || downloadURL.trim() === '') {
-    throw new Error("Cannot save image record without a valid downloadURL.");
+  const downloadURL = typeof uploadData.downloadURL === 'string' ? uploadData.downloadURL.trim() : '';
+  const fileReference = typeof uploadData.fileReference === 'string' ? uploadData.fileReference.trim() : '';
+  const primaryRef = downloadURL || fileReference;
+
+  if (!primaryRef) {
+    throw new Error("Cannot save image record without a valid downloadURL or fileReference.");
+  }
+
+  if (primaryRef.startsWith('data:') || downloadURL.startsWith('data:') || fileReference.startsWith('data:')) {
+    throw new Error("Base64 data URLs cannot be stored in Firestore. Upload the image to Firebase Storage first.");
   }
 
   const uploadTypeRaw = String(uploadData.uploadType || 'camera').toLowerCase();
@@ -392,17 +399,12 @@ export async function saveVisitorUpload(uploadData) {
   const docPayload = {
     participantId: participantId,
     fileName: fileName,
-    downloadURL: downloadURL,
-    fileReference: downloadURL, // Preserved for backwards compatibility
+    ...(downloadURL ? { downloadURL } : {}),
+    ...(fileReference ? { fileReference } : (downloadURL ? { fileReference: downloadURL } : {})),
     uploadType: uploadType,
     uploadedAt: uploadedAt,
     consentStatus: consentStatus
   };
-
-  const localList = getLocalCollection('visitor_uploads');
-  localList.unshift(docPayload);
-  saveLocalCollection('visitor_uploads', localList);
-  notifyRealtimeChange('visitor_uploads', docPayload);
 
   if (db && isFirebaseConfigured()) {
     try {
@@ -411,12 +413,23 @@ export async function saveVisitorUpload(uploadData) {
         serverUploadedAt: serverTimestamp()
       });
       console.log("Firestore [visitor_uploads] saved ID:", docRef.id, docPayload);
+
+      const localList = getLocalCollection('visitor_uploads');
+      localList.unshift(docPayload);
+      saveLocalCollection('visitor_uploads', localList);
+      notifyRealtimeChange('visitor_uploads', docPayload);
+
       return { success: true, id: docRef.id, isLive: true };
     } catch (err) {
       console.error("Firestore [visitor_uploads] write error:", err.message);
       return { success: false, error: err.message, isLive: false };
     }
   }
+
+  const localList = getLocalCollection('visitor_uploads');
+  localList.unshift(docPayload);
+  saveLocalCollection('visitor_uploads', localList);
+  notifyRealtimeChange('visitor_uploads', docPayload);
 
   return { success: true, isLive: false };
 }

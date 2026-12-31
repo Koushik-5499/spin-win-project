@@ -6,6 +6,9 @@
 import { 
   db,
   auth, 
+  storage,
+  ref,
+  getDownloadURL,
   signOut, 
   onAuthStateChanged, 
   fetchCollectionData, 
@@ -670,6 +673,31 @@ function renderLocationsTable() {
 // - Shows upload date and participant ID
 // - Handles broken or deleted images gracefully
 // ============================================================================
+const resolvedStorageUrlCache = new Map();
+
+function isHttpUrl(val) {
+  return typeof val === 'string' && /^https?:\/\//i.test(val);
+}
+
+export async function resolveUploadImageUrl(rawRef) {
+  if (!rawRef || typeof rawRef !== 'string') return '';
+  if (isHttpUrl(rawRef)) return rawRef;
+  if (rawRef.startsWith('data:')) return '';
+  if (resolvedStorageUrlCache.has(rawRef)) {
+    return resolvedStorageUrlCache.get(rawRef);
+  }
+  if (!storage || !isFirebaseConfigured()) return '';
+
+  try {
+    const url = await getDownloadURL(ref(storage, rawRef));
+    resolvedStorageUrlCache.set(rawRef, url);
+    return url;
+  } catch (err) {
+    console.warn(`Failed to resolve Storage image "${rawRef}":`, err.message);
+    return '';
+  }
+}
+
 function renderUploadsGrid() {
   const grid = document.getElementById('uploads-grid-container');
   if (!grid) return;
@@ -685,18 +713,29 @@ function renderUploadsGrid() {
     return;
   }
 
-  grid.innerHTML = filtered.map(item => {
-    const rawUrl = item.downloadURL || item.fileReference || '';
+  const pendingResolution = [];
+
+  grid.innerHTML = filtered.map((item, idx) => {
+    const rawRef = item.downloadURL || item.fileReference || '';
+    const cachedUrl = isHttpUrl(rawRef) ? rawRef : (resolvedStorageUrlCache.get(rawRef) || '');
+    const initialSrc = cachedUrl || 'assets/icons/camera.svg';
+    const needsResolve = !cachedUrl && rawRef && !rawRef.startsWith('data:');
+    if (needsResolve) {
+      pendingResolution.push({ idx, rawRef });
+    }
+
     const isCamera = String(item.uploadType || '').toLowerCase().includes('cam') || String(item.uploadType || '').toLowerCase().includes('front') || String(item.uploadType || '').toLowerCase().includes('back');
     const badgeLabel = isCamera ? '📸 Camera Selfie' : '🖼️ Gallery Image';
     const badgeColor = isCamera ? '#38bdf8' : '#34d399';
 
     return `
       <div class="upload-card">
-        <div class="upload-card-thumb-wrap" onclick="window.openImageLightbox('${encodeURI(rawUrl)}')">
-          <img src="${escapeHtml(rawUrl)}" 
+        <div class="upload-card-thumb-wrap" onclick="window.openImageLightbox('${encodeURI(rawRef)}')">
+          <img id="upload-thumb-${idx}"
+               src="${escapeHtml(initialSrc)}" 
                alt="Visitor Upload" 
                loading="lazy"
+               style="${cachedUrl ? '' : 'padding:28px;'}"
                onerror="this.onerror=null; this.src='assets/icons/camera.svg'; this.style.padding='28px'; this.parentElement.classList.add('img-error');">
           <span class="upload-card-badge" style="color: ${badgeColor}; border: 1px solid ${badgeColor}66;">
             ${badgeLabel}
@@ -710,15 +749,30 @@ function renderUploadsGrid() {
       </div>
     `;
   }).join('');
+
+  pendingResolution.forEach(async ({ idx, rawRef }) => {
+    const resolved = await resolveUploadImageUrl(rawRef);
+    if (!resolved) return;
+    const imgEl = document.getElementById(`upload-thumb-${idx}`);
+    if (imgEl) {
+      imgEl.style.padding = '';
+      imgEl.parentElement?.classList.remove('img-error');
+      imgEl.src = resolved;
+    }
+  });
 }
 
-window.openImageLightbox = function(imgSrc) {
+window.openImageLightbox = async function(imgRef) {
   const modal = document.getElementById('image-lightbox-modal');
   const modalImg = document.getElementById('lightbox-img');
-  if (modal && modalImg && imgSrc) {
-    modalImg.src = imgSrc;
-    modal.classList.add('active');
-  }
+  if (!modal || !modalImg || !imgRef) return;
+
+  const decodedRef = decodeURI(imgRef);
+  const resolvedUrl = await resolveUploadImageUrl(decodedRef);
+  if (!resolvedUrl) return;
+
+  modalImg.src = resolvedUrl;
+  modal.classList.add('active');
 };
 
 window.closeImageLightbox = function() {
