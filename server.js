@@ -110,6 +110,31 @@ function saveSessionAsync(req) {
   });
 }
 
+async function ensureGatewayState(pool, defaultMode) {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS gateway_state (
+      id INTEGER PRIMARY KEY,
+      active_app TEXT NOT NULL,
+      updated_at BIGINT,
+      updated_by TEXT
+    )
+  `);
+  const existing = await pool.query(`SELECT active_app FROM gateway_state WHERE id = 1`);
+  if (existing.rows.length > 0) {
+    const persisted = String(existing.rows[0].active_app || "").trim().toLowerCase();
+    if (persisted === "spin" || persisted === "student") {
+      return persisted;
+    }
+  }
+  await pool.query(
+    `INSERT INTO gateway_state (id, active_app, updated_at, updated_by)
+     VALUES (1, $1, $2, $3)
+     ON CONFLICT (id) DO UPDATE SET active_app = $1, updated_at = $2, updated_by = $3`,
+    [defaultMode, Date.now(), "startup"]
+  );
+  return defaultMode;
+}
+
 /**
  * Build the Spin & Win static Express router without loading C29 or PostgreSQL.
  */
@@ -164,9 +189,9 @@ function buildSpinRouter(spinDirectory, options = {}) {
 }
 
 /**
- * Mount authenticated server-side gateway & session switching endpoints.
+ * Mount authenticated server-side gateway & global application switching endpoints.
  */
-function mountGatewayControlRoutes(gatewayApp, { mode, env, verifyToken }) {
+function mountGatewayControlRoutes(gatewayApp, { env, verifyToken, gatewayState, setGlobalActiveApp }) {
   const jsonParser = express.json({ limit: "32kb" });
 
   gatewayApp.post("/gateway/spin/session", jsonParser, async (req, res) => {
@@ -208,7 +233,6 @@ function mountGatewayControlRoutes(gatewayApp, { mode, env, verifyToken }) {
         email: verified.email,
         verifiedAt: Date.now()
       };
-      req.session.activeApp = "spin";
       const csrfToken = ensureCsrfToken(req);
       await saveSessionAsync(req);
 
@@ -216,7 +240,7 @@ function mountGatewayControlRoutes(gatewayApp, { mode, env, verifyToken }) {
         authenticated: true,
         email: verified.email,
         csrfToken,
-        activeApp: req.session.activeApp
+        activeApp: gatewayState.activeApp
       });
     } catch (err) {
       return res.status(401).json({ error: err.message || "Authentication failed" });
@@ -232,7 +256,7 @@ function mountGatewayControlRoutes(gatewayApp, { mode, env, verifyToken }) {
       authenticated: true,
       email: req.session.spinAdmin.email,
       csrfToken,
-      activeApp: req.session.activeApp || mode
+      activeApp: gatewayState.activeApp
     });
   });
 
@@ -244,9 +268,6 @@ function mountGatewayControlRoutes(gatewayApp, { mode, env, verifyToken }) {
       return res.status(403).json({ error: "Invalid CSRF token" });
     }
     delete req.session.spinAdmin;
-    if (!req.session.userId) {
-      req.session.activeApp = mode;
-    }
     await saveSessionAsync(req);
     return res.status(200).json({ success: true });
   });
@@ -264,7 +285,7 @@ function mountGatewayControlRoutes(gatewayApp, { mode, env, verifyToken }) {
       spinAdminEmail: hasSpinAdmin ? req.session.spinAdmin.email : null,
       c29Authenticated,
       c29Role: c29Authenticated ? req.session.role || "user" : null,
-      activeApp: (req.session && req.session.activeApp) || mode,
+      activeApp: gatewayState.activeApp,
       csrfToken
     });
   });
@@ -280,8 +301,7 @@ function mountGatewayControlRoutes(gatewayApp, { mode, env, verifyToken }) {
       return res.status(403).json({ error: "Invalid CSRF token" });
     }
 
-    req.session.activeApp = "student";
-    await saveSessionAsync(req);
+    await setGlobalActiveApp("student", req.session.spinAdmin.email || "spin-admin");
     return res.status(200).json({
       success: true,
       activeApp: "student",
@@ -296,15 +316,14 @@ function mountGatewayControlRoutes(gatewayApp, { mode, env, verifyToken }) {
     if (!req.session || (!hasSpinAdmin && !req.session.userId)) {
       return res.status(401).json({ error: "Authentication required" });
     }
-    if (!hasSpinAdmin && !isC29Admin) {
-      return res.status(403).json({ error: "Forbidden: administrator privileges required" });
+    if (!isC29Admin) {
+      return res.status(403).json({ error: "Forbidden: C29 administrator authentication required" });
     }
     if (!verifyCsrf(req)) {
       return res.status(403).json({ error: "Invalid CSRF token" });
     }
 
-    req.session.activeApp = "spin";
-    await saveSessionAsync(req);
+    await setGlobalActiveApp("spin", req.session.username || "c29-admin");
     return res.status(200).json({
       success: true,
       activeApp: "spin",
@@ -328,12 +347,14 @@ async function createGateway(options = {}) {
     validateStudentEnv(env);
   }
 
+  const gatewayState = { activeApp: mode };
+
   const gatewayApp = express();
   gatewayApp.set("trust proxy", 1);
   gatewayApp.disable("x-powered-by");
 
   gatewayApp.get("/health", (req, res) => {
-    res.status(200).json({ status: "ok", mode });
+    res.status(200).json({ status: "ok", mode: gatewayState.activeApp });
   });
 
   // Spin-only standalone mode (when no C29 DB environment is configured)
@@ -372,12 +393,23 @@ async function createGateway(options = {}) {
 
   try {
     await ensureSchema(pool);
+    gatewayState.activeApp = await ensureGatewayState(pool, mode);
   } catch (err) {
     if (ownsPool && typeof pool.end === "function") {
       await pool.end().catch(() => {});
     }
     throw err;
   }
+
+  const setGlobalActiveApp = async (nextApp, updatedBy) => {
+    await pool.query(
+      `INSERT INTO gateway_state (id, active_app, updated_at, updated_by)
+       VALUES (1, $1, $2, $3)
+       ON CONFLICT (id) DO UPDATE SET active_app = $1, updated_at = $2, updated_by = $3`,
+      [nextApp, Date.now(), String(updatedBy || "system")]
+    );
+    gatewayState.activeApp = nextApp;
+  };
 
   const pgSession = require("connect-pg-simple")(session);
   const sessionStore =
@@ -419,8 +451,8 @@ async function createGateway(options = {}) {
   // 1. Shared session middleware (used by gateway controls and reused by C29)
   gatewayApp.use(sessionMiddleware);
 
-  // 2. Gateway authentication & application switching endpoints
-  mountGatewayControlRoutes(gatewayApp, { mode, env, verifyToken });
+  // 2. Gateway authentication & global application switching endpoints
+  mountGatewayControlRoutes(gatewayApp, { env, verifyToken, gatewayState, setGlobalActiveApp });
 
   // 3. Spin & Win Admin entrypoints and guarded dashboard (always reachable by authorized admins)
   gatewayApp.get(["/admin", "/admin/"], (req, res) => {
@@ -448,10 +480,9 @@ async function createGateway(options = {}) {
     return express.static(path.join(spinDirectory, "assets"), { dotfiles: "ignore" })(req, res, next);
   });
 
-  // 4. Session-based application routing between Spin & Win and C29 Student Database
+  // 4. Global persisted application routing between Spin & Win and C29 Student Database
   gatewayApp.use((req, res, next) => {
-    const activeApp = (req.session && req.session.activeApp) || mode;
-    if (activeApp === "student") {
+    if (gatewayState.activeApp === "student") {
       if (req.path === "/login") {
         return res.redirect("/login.html");
       }

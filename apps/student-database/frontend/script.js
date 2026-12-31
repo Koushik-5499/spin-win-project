@@ -538,7 +538,7 @@ async function initBackToSpinAdmin() {
     const res = await fetch("/gateway/session-info");
     if (!res.ok) return;
     const info = await res.json();
-    if (!info.hasSpinAdmin && info.c29Role !== "admin") return;
+    if (info.c29Role !== "admin") return;
     backBtn.style.display = "inline-block";
     backBtn.addEventListener("click", async () => {
       backBtn.disabled = true;
